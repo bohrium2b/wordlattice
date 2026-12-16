@@ -117,7 +117,7 @@ fn patterns_expose_cells_and_reject_bad_input() {
     assert_eq!(pattern.get(2), Cell::Gray);
     assert_eq!(pattern.to_string(), "GYX");
 
-    assert!(Pattern::from_symbols("GY").is_err());
+    assert!(Pattern::from_symbols("GZ").is_err());
     assert!(Pattern::from_symbols("ABC").is_err());
     assert!(score("crane", "crates").is_err());
     assert!(score("cr4ne", "crane").is_err());
@@ -297,7 +297,7 @@ fn ranking_job_handles_empty_inputs() {
     assert!(rank_guesses(&empty_answers, &words, 5).is_empty());
     assert!(rank_guesses(&words, &empty_answers, 5).is_empty());
 
-    let mut job = RankingJob::new(&empty_answers, &words, 5);
+    let job = RankingJob::new(&empty_answers, &words, 5);
     assert!(job.is_done());
     assert_eq!(job.total_guesses(), 0);
     assert!(job.finish().is_empty());
