@@ -140,52 +140,50 @@
       };
     in
     {
-      ${system} = {
-        packages = {
-          default = desktop;
-          wordapp = desktop;
-          inherit web;
-        };
-
-        checks = checks // {
-          default = pkgs.symlinkJoin {
-            name = "wordlattice-checks";
-            paths = builtins.attrValues checks;
-          };
-        };
-
-        devShells.default = craneLib.devShell {
-          packages = [
-            rustToolchain
-            wasmBindgen
-            pkgs.python3
-          ];
-          shellHook = ''
-            echo "Word Lattice development shell"
-            echo "  desktop: cargo run --release -p wordapp"
-            echo "  tests:   cargo test --workspace"
-            echo "  web:     ./scripts/build-web.sh"
-            echo "  serve:   python3 -m http.server 8080 --directory dist"
-          '';
-        };
-
-        apps = {
-          default = {
-            type = "app";
-            program = "${desktop}/bin/wordlattice";
-          };
-          wordapp = {
-            type = "app";
-            program = "${desktop}/bin/wordlattice";
-          };
-          serve = {
-            type = "app";
-            program = "${pkgs.python3}/bin/python3";
-            args = [ "-m" "http.server" "8080" "--directory" "${web}" ];
-          };
-        };
-
-        formatter = pkgs.nixfmt-rfc-style;
+      packages.${system} = {
+        default = desktop;
+        wordapp = desktop;
+        inherit web;
       };
+
+      checks.${system} = checks // {
+        default = pkgs.symlinkJoin {
+          name = "wordlattice-checks";
+          paths = builtins.attrValues checks;
+        };
+      };
+
+      devShells.${system}.default = craneLib.devShell {
+        packages = [
+          rustToolchain
+          wasmBindgen
+          pkgs.python3
+        ];
+        shellHook = ''
+          echo "Word Lattice development shell"
+          echo "  desktop: cargo run --release -p wordapp"
+          echo "  tests:   cargo test --workspace"
+          echo "  web:     ./scripts/build-web.sh"
+          echo "  serve:   python3 -m http.server 8080 --directory dist"
+        '';
+      };
+
+      apps.${system} = {
+        default = {
+          type = "app";
+          program = "${desktop}/bin/wordlattice";
+        };
+        wordapp = {
+          type = "app";
+          program = "${desktop}/bin/wordlattice";
+        };
+        serve = {
+          type = "app";
+          program = "${pkgs.python3}/bin/python3";
+          args = [ "-m" "http.server" "8080" "--directory" "${web}" ];
+        };
+      };
+
+      formatter.${system} = pkgs.nixfmt-rfc-style;
     };
 }
