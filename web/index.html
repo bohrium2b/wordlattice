@@ -2,10 +2,274 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Word Lattice</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta
+      name="description"
+      content="Word Lattice turns Wordle clues and guess feedback into a live shortlist of possible answers and ranked next guesses. Everything runs in your browser."
+    />
+    <meta name="theme-color" content="#f4f0e8" />
+    <title>Word Lattice — clue-first Wordle workbench</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f4f0e8;
+        --surface: #fffdf9;
+        --border: #e3dace;
+        --text: #211f1c;
+        --muted: #6d655b;
+        --accent: #3157c4;
+        --accent-soft: #e8edfa;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      #wordlattice-canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        height: 100dvh;
+        outline: none;
+        touch-action: none;
+      }
+
+      #boot {
+        position: fixed;
+        inset: 0;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background:
+          radial-gradient(circle at 50% 32%, rgba(49, 87, 196, 0.09), transparent 42%),
+          var(--bg);
+        transition: opacity 180ms ease;
+      }
+
+      body.ready #boot,
+      body.failed #boot {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      #boot[hidden] {
+        display: none;
+      }
+
+      .boot-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+        max-width: 380px;
+        text-align: center;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .mark {
+        display: grid;
+        grid-template-columns: repeat(3, 7px);
+        gap: 3px;
+        width: 40px;
+        height: 40px;
+        padding: 6px;
+        border-radius: 12px;
+        background: var(--accent);
+        box-shadow: 0 8px 24px rgba(49, 87, 196, 0.22);
+      }
+
+      .mark span {
+        width: 7px;
+        height: 7px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.28);
+      }
+
+      .mark span.on {
+        background: #ffffff;
+      }
+
+      .mark span.mid {
+        background: #e3a21d;
+      }
+
+      .brand-name {
+        font-size: 22px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+      }
+
+      .tagline {
+        margin: -8px 0 0;
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.5;
+      }
+
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        padding: 8px 13px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 12.5px;
+        font-weight: 500;
+      }
+
+      .spinner {
+        width: 13px;
+        height: 13px;
+        border: 2px solid var(--border);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 700ms linear infinite;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      .error {
+        display: none;
+        max-width: 480px;
+        padding: 18px 20px;
+        border: 1px solid rgba(178, 59, 44, 0.35);
+        border-radius: 14px;
+        background: #fae8e4;
+        color: #7d271d;
+        text-align: left;
+        font-size: 13.5px;
+        line-height: 1.55;
+      }
+
+      .error strong {
+        display: block;
+        margin-bottom: 4px;
+        font-size: 14px;
+      }
+
+      .error code {
+        font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        word-break: break-word;
+      }
+
+      body.failed .status,
+      body.failed .tagline {
+        display: none;
+      }
+
+      body.failed .error {
+        display: block;
+      }
+
+      body.failed .spinner {
+        display: none;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .spinner {
+          animation: none;
+        }
+        #boot {
+          transition: none;
+        }
+      }
+    </style>
   </head>
   <body>
-    <p>Word Lattice web shell — replaced by the real shell after the app is built.</p>
+    <canvas
+      id="wordlattice-canvas"
+      aria-label="Word Lattice interactive clue board and solver"
+      tabindex="0"
+    ></canvas>
+
+    <div id="boot" role="status" aria-live="polite">
+      <div class="boot-card">
+        <div class="brand">
+          <div class="mark" aria-hidden="true">
+            <span class="on"></span><span></span><span class="on"></span>
+            <span></span><span class="mid"></span><span></span>
+            <span class="on"></span><span class="on"></span><span class="on"></span>
+          </div>
+          <span class="brand-name">Word Lattice</span>
+        </div>
+        <p class="tagline">Clue-first Wordle workbench</p>
+        <div class="status"><span class="spinner" aria-hidden="true"></span>Loading the workbench…</div>
+        <div class="error" id="boot-error" role="alert"></div>
+      </div>
+    </div>
+
+    <noscript>
+      <div class="boot-card" style="position: fixed; inset: 0; margin: auto">
+        Word Lattice needs JavaScript and WebGL enabled to run.
+      </div>
+    </noscript>
+
+    <script type="module">
+      const boot = document.getElementById("boot");
+      const errorBox = document.getElementById("boot-error");
+
+      function fail(title, detail) {
+        document.body.classList.remove("ready");
+        document.body.classList.add("failed");
+        boot.hidden = false;
+        errorBox.innerHTML = "";
+        const heading = document.createElement("strong");
+        heading.textContent = title;
+        const text = document.createElement("span");
+        text.textContent = detail;
+        errorBox.append(heading, text);
+      }
+
+      if (window.location.protocol === "file:") {
+        fail(
+          "This page needs a local web server",
+          "Browsers do not allow wasm modules to load from file:// URLs. Run the dev shell's serve command and open http://localhost:8080 instead."
+        );
+      } else {
+        try {
+          const { default: init, start } = await import("./wordlattice.js");
+          await init();
+          await start("wordlattice-canvas");
+          document.body.classList.add("ready");
+          window.setTimeout(() => {
+            boot.hidden = true;
+          }, 260);
+        } catch (error) {
+          console.error("Word Lattice failed to start", error);
+          fail(
+            "Word Lattice could not start",
+            "The browser may be missing WebGL 2 or the wasm bundle may be incomplete. Reload the page, or try a recent version of Chrome, Firefox, or Safari. Details: " +
+              (error && error.message ? error.message : String(error))
+          );
+        }
+      }
+    </script>
   </body>
 </html>

@@ -231,18 +231,18 @@ fn apply_feedback(
         let rule = &mut rules[index];
         let display = char::from(letter.to_ascii_uppercase());
 
-        for position in 0..len {
+        for (position, slot) in fixed.iter_mut().enumerate().take(len) {
             if greens & (1 << position) == 0 {
                 continue;
             }
-            match fixed[position] {
+            match *slot {
                 Some(existing) if existing != letter => issues.push(format!(
                     "Cell {} is fixed to both {} and {display}.",
                     position + 1,
                     char::from(existing.to_ascii_uppercase())
                 )),
                 Some(_) => {}
-                None => fixed[position] = Some(letter),
+                None => *slot = Some(letter),
             }
         }
 
@@ -265,7 +265,11 @@ fn validate(
     for rule in rules {
         let display = char::from(rule.letter.to_ascii_uppercase());
         let allowed_count = (rule.allowed & all_mask).count_ones() as u8;
-        let fixed_count = fixed.iter().flatten().filter(|letter| **letter == rule.letter).count() as u8;
+        let fixed_count = fixed
+            .iter()
+            .flatten()
+            .filter(|letter| **letter == rule.letter)
+            .count() as u8;
 
         if rule.min > rule.max {
             issues.push(format!(

@@ -51,7 +51,7 @@
         version = "0.1.0";
         inherit cargoArtifacts;
         doCheck = false;
-        cargoBuildCommand = "cargo build --release --locked --offline -p wordapp --bin wordlattice";
+        cargoBuildExtraArgs = "-p wordapp --bin wordlattice";
         installPhase = ''
           runHook preInstall
 
@@ -88,7 +88,8 @@
 
       webDeps = craneLib.buildDepsOnly (commonArgs // {
         pname = "wordlattice-web-deps";
-        cargoBuildCommand = "cargo build --release --locked --offline --target wasm32-unknown-unknown -p wordapp --lib";
+        cargoBuildCommand = "cargoWithProfile build --target wasm32-unknown-unknown";
+        cargoBuildExtraArgs = "-p wordapp --lib";
       });
 
       web = craneLib.buildPackage (commonArgs // {
@@ -130,11 +131,11 @@
         inherit desktop web;
         tests = craneLib.cargoTest (commonArgs // {
           inherit cargoArtifacts;
-          cargoTestCommand = "cargo test --release --locked --offline --workspace";
+          cargoTestExtraArgs = "--release --workspace";
         });
         clippy = craneLib.cargoClippy (commonArgs // {
           inherit cargoArtifacts;
-          cargoClippyExtraArgs = "--locked --workspace --all-targets -- -D warnings";
+          cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
         });
         fmt = craneLib.cargoFmt { inherit src; };
       };

@@ -23,10 +23,7 @@ fn mask_records_allowed_cells_and_requires_the_letter() {
 #[test]
 fn mask_parser_ignores_blank_rows_normalizes_case_and_rejects_bad_input() {
     let clues = parse_masks("\n  _R___  \n_____\nO_OOO\nm__mm\nV_V_V\n").unwrap();
-    let letters: Vec<char> = clues
-        .iter()
-        .map(|clue| char::from(clue.letter))
-        .collect();
+    let letters: Vec<char> = clues.iter().map(|clue| char::from(clue.letter)).collect();
     assert_eq!(letters, vec!['r', 'o', 'm', 'v']);
 
     let mixed = parse_masks("AB___").unwrap_err().to_string();
@@ -47,8 +44,15 @@ fn vroom_clues_leave_exactly_vroom_in_the_official_guess_list() {
     let clues = parse_masks("_R___\nO_OOO\nM__MM\nV_V_V").unwrap();
     let constraints = Constraints::build(5, &clues, &[]);
 
-    assert!(constraints.issues().is_empty(), "{:?}", constraints.issues());
-    assert_eq!(filter_words(official_guesses(), &constraints), vec!["vroom"]);
+    assert!(
+        constraints.issues().is_empty(),
+        "{:?}",
+        constraints.issues()
+    );
+    assert_eq!(
+        filter_words(official_guesses(), &constraints),
+        vec!["vroom"]
+    );
 }
 
 #[test]
@@ -161,7 +165,10 @@ fn letter_clues_and_guess_feedback_are_combined() {
     let constraints = Constraints::build(5, &clues, &[feedback]);
 
     assert!(constraints.issues().is_empty());
-    assert_eq!(filter_words(official_guesses(), &constraints), vec!["vroom"]);
+    assert_eq!(
+        filter_words(official_guesses(), &constraints),
+        vec!["vroom"]
+    );
 }
 
 #[test]
@@ -171,7 +178,7 @@ fn contradictory_guesses_report_conflicts_and_leave_no_candidates() {
     let constraints = Constraints::build(5, &[], &[first, second]);
 
     assert!(!constraints.issues().is_empty());
-    assert!(constraints.matches("crane") == false);
+    assert!(!constraints.matches("crane"));
     assert!(filter_words(official_guesses(), &constraints).is_empty());
 }
 

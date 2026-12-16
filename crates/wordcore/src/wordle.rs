@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_WORD_LEN: usize = 15;
 
 pub(crate) const POW3: [u32; MAX_WORD_LEN + 1] = [
-    1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19_683, 59_049, 177_147, 531_441, 1_594_323,
-    4_782_969, 14_348_907,
+    1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19_683, 59_049, 177_147, 531_441, 1_594_323, 4_782_969,
+    14_348_907,
 ];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,6 +102,10 @@ impl Pattern {
 
     pub fn len(self) -> usize {
         self.len as usize
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
     }
 
     pub fn code(self) -> u32 {

@@ -35,11 +35,19 @@ pub fn score_guess(guess: &str, answers: &[String]) -> Option<GuessScore> {
     let len = first.len();
     if guess.len() != len
         || validate_word(guess).is_err()
-        || answers.iter().any(|answer| answer.len() != len)
+        || answers.iter().any(|answer| {
+            answer.len() != len || !answer.bytes().all(|byte| byte.is_ascii_lowercase())
+        })
     {
         return None;
     }
 
+    score_validated(guess, answers)
+}
+
+/// Score a guess against answers that are already known to be valid and equally long.
+fn score_validated(guess: &str, answers: &[String]) -> Option<GuessScore> {
+    let len = answers.first()?.len();
     let pattern_count = 3usize.pow(len as u32);
     let mut counts = vec![0usize; pattern_count];
     let guess_bytes = guess.as_bytes();
@@ -131,7 +139,11 @@ impl RankingJob {
 
         Self {
             answers: valid_answers,
-            guesses: if limit == 0 { Vec::new() } else { valid_guesses },
+            guesses: if limit == 0 {
+                Vec::new()
+            } else {
+                valid_guesses
+            },
             next_guess: 0,
             limit,
             best: Vec::new(),
@@ -166,7 +178,7 @@ impl RankingJob {
 
         while self.next_guess < end {
             let index = self.next_guess;
-            if let Some(score) = score_guess(&self.guesses[index], &self.answers) {
+            if let Some(score) = score_validated(&self.guesses[index], &self.answers) {
                 self.best.push(score);
                 self.best.sort_by(compare_scores);
                 self.best.truncate(self.limit);
