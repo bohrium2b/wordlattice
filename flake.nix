@@ -97,6 +97,7 @@
         version = "0.1.0";
         cargoArtifacts = webDeps;
         doCheck = false;
+        doNotPostBuildInstallCargoBinaries = true;
         nativeBuildInputs = [ wasmBindgen ];
 
         buildPhase = ''
