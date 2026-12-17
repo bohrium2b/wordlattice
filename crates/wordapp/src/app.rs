@@ -3,22 +3,23 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Align2, ComboBox, Context, CornerRadius, Frame, Key, Layout, Margin, Response,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    self, Align, Align2, ComboBox, Context, CornerRadius, Frame, Key, Layout, Margin, Pos2, Rect,
+    Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
 };
-use wordcore::clues::{parse_masks, LetterClue, Presence};
+use wordcore::clues::{full_mask, parse_masks, LetterClue, Presence};
 use wordcore::constraints::{Constraints, GuessFeedback};
 use wordcore::dictionary::{official_answers, official_guesses, parse_words};
 use wordcore::solver::{filter_words, GuessScore, RankingJob};
 use wordcore::wordle::{Cell, Pattern};
 
+use crate::icons::{icon_button, icon_button_sized, Icon};
 use crate::state::{
     share_code_from_hash, DictionaryChoice, PuzzleData, ThemeMode, MAX_UI_WORD_LEN, MIN_WORD_LEN,
 };
 use crate::theme::{self, bold, medium, mono, regular, semibold, Palette};
 use crate::widgets::{
-    badge, brand_mark, button, card, clue_cell, divider, feedback_tile, fixed_mask, icon_button,
-    mini_tiles, pattern_row, progress_bar, ButtonKind,
+    brand_mark, button, card, clue_cell, divider, feedback_tile, fixed_mask, mini_tiles,
+    pattern_row, progress_bar, ButtonKind,
 };
 
 const SAVE_KEY: &str = "wordlattice.puzzle.v1";
@@ -34,42 +35,49 @@ enum InputTab {
 #[derive(Clone, Debug)]
 struct FeedbackRow {
     guess: String,
-    cells: Vec<Option<Cell>>,
+    cells: Vec<Cell>,
+    /// Cells still following automatic deductions from clues and other guesses.
+    auto: Vec<bool>,
 }
 
 impl FeedbackRow {
     fn draft(guess: String, len: usize) -> Self {
         Self {
             guess,
-            cells: vec![None; len],
+            cells: vec![Cell::Gray; len],
+            auto: vec![true; len],
         }
     }
 
     fn from_feedback(feedback: &GuessFeedback) -> Self {
+        let cells = feedback.pattern.cells();
+        let auto = vec![false; cells.len()];
         Self {
             guess: feedback.guess.clone(),
-            cells: feedback.pattern.cells().into_iter().map(Some).collect(),
+            cells,
+            auto,
         }
-    }
-
-    fn is_complete(&self) -> bool {
-        !self.cells.is_empty() && self.cells.iter().all(Option::is_some)
     }
 
     fn to_feedback(&self) -> Option<GuessFeedback> {
-        let cells: Option<Vec<Cell>> = self.cells.iter().copied().collect();
-        let pattern = Pattern::from_cells(&cells?).ok()?;
+        let pattern = Pattern::from_cells(&self.cells).ok()?;
         Some(GuessFeedback::new(self.guess.clone(), pattern))
     }
 
-    fn cycle_cell(cell: Option<Cell>) -> Option<Cell> {
+    fn cycle_cell(cell: Cell) -> Cell {
         match cell {
-            None => Some(Cell::Green),
-            Some(Cell::Green) => Some(Cell::Yellow),
-            Some(Cell::Yellow) => Some(Cell::Gray),
-            Some(Cell::Gray) => None,
+            Cell::Gray => Cell::Yellow,
+            Cell::Yellow => Cell::Green,
+            Cell::Green => Cell::Gray,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct DerivedClue {
+    clue: LetterClue,
+    /// Cells fixed to this letter by guess feedback.
+    fixed: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +128,8 @@ pub struct WordApp {
 
     candidates_filter: String,
     expanded_guess: Option<String>,
+    info_open: Option<String>,
+    info_anchor: Option<Rect>,
     toast: Option<Toast>,
 
     revision: u64,
@@ -185,6 +195,8 @@ impl WordApp {
             custom_error: None,
             candidates_filter: String::new(),
             expanded_guess: None,
+            info_open: None,
+            info_anchor: None,
             toast: None,
             revision: 1,
             universe_revision: 1,
@@ -243,6 +255,8 @@ impl WordApp {
         self.custom_error = None;
         self.candidates_filter.clear();
         self.expanded_guess = None;
+        self.info_open = None;
+        self.info_anchor = None;
         self.custom_len = self.data.len;
         self.sync_guesses_from_rows();
         self.derived_revision = u64::MAX;
@@ -256,6 +270,80 @@ impl WordApp {
             .iter()
             .filter_map(FeedbackRow::to_feedback)
             .collect();
+    }
+
+    /// Letter clues implied by the current guess feedback, for display in the Letter clues tab.
+    fn feedback_clues(&self) -> Vec<DerivedClue> {
+        let feedbacks: Vec<GuessFeedback> = self
+            .feedback_rows
+            .iter()
+            .filter_map(FeedbackRow::to_feedback)
+            .collect();
+        derive_feedback_clues(self.data.len, &feedbacks)
+    }
+
+    /// Fill cells that the clues and the other guesses already decide.
+    fn recompute_auto_fills(&mut self) -> bool {
+        if self.feedback_rows.is_empty() {
+            return false;
+        }
+        let len = self.data.len;
+        let clues = self.data.clues.clone();
+        let mut changed = false;
+        for index in 0..self.feedback_rows.len() {
+            let others: Vec<GuessFeedback> = self
+                .feedback_rows
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .filter_map(|(_, row)| row.to_feedback())
+                .collect();
+            let constraints = Constraints::build(len, &clues, &others);
+            let row = &mut self.feedback_rows[index];
+            let letters = row.guess.as_bytes();
+            for position in 0..len.min(row.cells.len()) {
+                if !row.auto.get(position).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(&letter) = letters.get(position) else {
+                    continue;
+                };
+                let next = deduced_cell(&constraints, len, position, letter).unwrap_or(Cell::Gray);
+                if row.cells[position] != next {
+                    row.cells[position] = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.sync_guesses_from_rows();
+        }
+        changed
+    }
+
+    fn fill_guess_feedback(&mut self, ctx: &Context, guess: &str) {
+        if guess.len() != self.data.len {
+            return;
+        }
+        if self.feedback_rows.iter().any(|row| row.guess == guess) {
+            self.tab = InputTab::GuessFeedback;
+            self.notify(
+                ctx,
+                format!(
+                    "{} is already in guess feedback",
+                    guess.to_ascii_uppercase()
+                ),
+            );
+            return;
+        }
+        self.feedback_rows
+            .push(FeedbackRow::draft(guess.to_owned(), self.data.len));
+        self.recompute_auto_fills();
+        self.sync_guesses_from_rows();
+        self.tab = InputTab::GuessFeedback;
+        self.new_guess.clear();
+        self.new_guess_error = None;
+        self.bump();
     }
 
     fn load_example(&mut self, ctx: &Context) {
@@ -308,6 +396,7 @@ impl WordApp {
         }
 
         if self.derived_revision != self.revision {
+            self.recompute_auto_fills();
             let feedbacks = self.data.guesses_for_constraints();
             self.constraints = Constraints::build(self.data.len, &self.data.clues, &feedbacks);
             let candidates: Vec<String> = if self.constraints.is_possible() {
@@ -476,6 +565,7 @@ impl eframe::App for WordApp {
         self.advance_ranking(ctx);
 
         let p = theme::apply(ctx, self.data.theme);
+        self.info_anchor = None;
 
         egui::CentralPanel::default()
             .frame(
@@ -491,18 +581,36 @@ impl eframe::App for WordApp {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                         let total_width = ui.available_width();
                         let max_width = 1280.0;
-                        let padding = ((total_width - max_width) / 2.0).clamp(16.0, 64.0) as i8;
-                        Frame::new()
-                            .inner_margin(Margin::symmetric(padding, 22))
-                            .show(ui, |ui| {
+                        let side_pad = ((total_width - max_width) / 2.0).max(16.0);
+                        let content_width = (total_width - side_pad * 2.0).max(160.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(side_pad);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.set_width(content_width);
+                                ui.add_space(22.0);
                                 self.header(ui, &p);
                                 ui.add_space(16.0);
                                 let width = ui.available_width();
-                                if width >= 940.0 {
-                                    ui.columns(2, |columns| {
-                                        self.left_panel(&mut columns[0], &p);
-                                        self.right_panel(&mut columns[1], &p);
-                                    });
+                                let min_left =
+                                    320.0 + self.data.len.saturating_sub(5) as f32 * 15.0;
+                                if width >= 780.0 {
+                                    let gap = 16.0;
+                                    let left_width = (width * 0.36)
+                                        .clamp(min_left, 430.0)
+                                        .min((width - gap - 440.0).max(min_left));
+                                    let right_width = (width - left_width - gap).max(240.0);
+                                    two_column_layout(
+                                        ui,
+                                        left_width,
+                                        right_width,
+                                        gap,
+                                        |left, right| {
+                                            self.left_panel(left, &p);
+                                            self.right_panel(right, &p);
+                                        },
+                                    );
                                 } else {
                                     self.left_panel(ui, &p);
                                     ui.add_space(16.0);
@@ -510,10 +618,13 @@ impl eframe::App for WordApp {
                                 }
                                 ui.add_space(24.0);
                                 self.footer(ui, &p);
+                                ui.add_space(22.0);
                             });
+                        });
                     });
             });
 
+        self.show_info_popup(ctx, &p);
         self.show_paste_modal(ctx, &p);
         self.show_share_modal(ctx, &p);
         self.show_custom_modal(ctx, &p);
@@ -551,14 +662,11 @@ impl WordApp {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let theme_label = match self.data.theme {
-                    ThemeMode::Light => "Dark",
-                    ThemeMode::Dark => "Light",
+                let (theme_icon, theme_tip) = match self.data.theme {
+                    ThemeMode::Light => (Icon::Sun, "Switch to the dark theme"),
+                    ThemeMode::Dark => (Icon::Moon, "Switch to the light theme"),
                 };
-                if button(ui, p, ButtonKind::Ghost, theme_label, true)
-                    .on_hover_text("Toggle the color theme")
-                    .clicked()
-                {
+                if icon_button_sized(ui, p, theme_icon, theme_tip, 34.0).clicked() {
                     self.data.theme = self.data.theme.toggled();
                 }
                 if button(ui, p, ButtonKind::Secondary, "Share", true).clicked() {
@@ -598,7 +706,7 @@ impl WordApp {
             );
             ui.label(RichText::new("·").font(regular(12.0)).color(p.faint));
             ui.label(
-                RichText::new("Space is the grey feedback color.")
+                RichText::new("Click a feedback tile to cycle grey, yellow, green.")
                     .font(regular(12.0))
                     .color(p.faint),
             );
@@ -636,6 +744,8 @@ impl WordApp {
             );
             ui.add_space(10.0);
 
+            let derived_clues = self.feedback_clues();
+            let clue_count = self.data.clues.len() + derived_clues.len();
             let tab_spacing = 8.0;
             let tab_width = ((ui.available_width() - tab_spacing) / 2.0).max(120.0);
             ui.horizontal(|ui| {
@@ -643,7 +753,7 @@ impl WordApp {
                 let clue_tab = self.tab_button(
                     ui,
                     p,
-                    &format!("Letter clues  {}", self.data.clues.len()),
+                    &format!("Letter clues  {clue_count}"),
                     self.tab == InputTab::LetterClues,
                     tab_width,
                 );
@@ -664,7 +774,7 @@ impl WordApp {
             ui.add_space(10.0);
 
             match self.tab {
-                InputTab::LetterClues => self.letter_clue_tab(ui, p),
+                InputTab::LetterClues => self.letter_clue_tab(ui, p, &derived_clues),
                 InputTab::GuessFeedback => self.guess_feedback_tab(ui, p),
             }
         });
@@ -708,8 +818,8 @@ impl WordApp {
         .inner
     }
 
-    fn letter_clue_tab(&mut self, ui: &mut Ui, p: &Palette) {
-        if self.data.clues.is_empty() {
+    fn letter_clue_tab(&mut self, ui: &mut Ui, p: &Palette, derived_clues: &[DerivedClue]) {
+        if self.data.clues.is_empty() && derived_clues.is_empty() {
             Frame::new()
                 .fill(p.surface_alt)
                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -746,20 +856,28 @@ impl WordApp {
                     .corner_radius(13)
                     .inner_margin(Margin::symmetric(10, 9))
                     .show(ui, |ui| {
+                        let spacing = 5.0;
+                        let available = ui.available_width();
+                        let gaps = spacing * (len as f32 + 2.0);
+                        let fixed = 36.0 + 2.0 + 30.0;
+                        let cell = ((available - fixed - gaps) / len.max(1) as f32)
+                            .clamp(14.0, 36.0)
+                            .floor();
+                        let badge_size = cell.clamp(26.0, 36.0);
                         ui.horizontal(|ui| {
-                            let _ = letter_badge(ui, p, letter, 36.0);
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            let _ = letter_badge(ui, p, letter, badge_size);
                             ui.add_space(2.0);
-                            let cell = 36.0;
                             for position in 0..len {
                                 let allowed = clue.is_allowed(position);
-                                let response = clue_cell(ui, p, letter, allowed, cell);
+                                let response = clue_cell(ui, p, letter, allowed, false, true, cell);
                                 if response.clicked() {
                                     clue.set_allowed(position, !allowed);
                                     row_changed = true;
                                 }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, p, "×", "Remove this clue").clicked() {
+                                if icon_button(ui, p, Icon::X, "Remove this clue").clicked() {
                                     remove_index = Some(index);
                                 }
                             });
@@ -811,6 +929,53 @@ impl WordApp {
             }
             if changed {
                 self.bump();
+            }
+        }
+
+        if !derived_clues.is_empty() {
+            let len = self.data.len;
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("From guess feedback")
+                    .font(semibold(12.0))
+                    .color(p.muted),
+            );
+            ui.add_space(4.0);
+            for derived in derived_clues {
+                let clue = &derived.clue;
+                let letter = clue.display_letter();
+                Frame::new()
+                    .fill(p.surface_alt)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(13)
+                    .inner_margin(Margin::symmetric(10, 9))
+                    .show(ui, |ui| {
+                        let spacing = 5.0;
+                        let available = ui.available_width();
+                        let gaps = spacing * (len as f32 + 1.0);
+                        let fixed = 36.0 + 2.0;
+                        let cell = ((available - fixed - gaps) / len.max(1) as f32)
+                            .clamp(14.0, 36.0)
+                            .floor();
+                        let badge_size = cell.clamp(26.0, 36.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            let _ = letter_badge(ui, p, letter, badge_size);
+                            ui.add_space(2.0);
+                            for position in 0..len {
+                                let allowed = clue.is_allowed(position);
+                                let is_fixed = derived.fixed & (1 << position) != 0;
+                                let _ = clue_cell(ui, p, letter, allowed, is_fixed, false, cell);
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(clue.presence.label())
+                                .font(medium(12.0))
+                                .color(p.text),
+                        );
+                    });
+                ui.add_space(6.0);
             }
         }
 
@@ -867,7 +1032,7 @@ impl WordApp {
 
     fn guess_feedback_tab(&mut self, ui: &mut Ui, p: &Palette) {
         ui.label(
-            RichText::new("Enter a guess, then click its tiles: green → yellow → grey. A row filters once every tile is scored.")
+            RichText::new("Enter a guess, then click its tiles to cycle grey → yellow → green. Right-click a tile to pick a colour.")
                 .font(regular(13.0))
                 .color(p.muted),
         );
@@ -880,7 +1045,7 @@ impl WordApp {
             let field_width = (ui.available_width() - button_width - 8.0).max(80.0);
             let response = ui.add(
                 TextEdit::singleline(&mut self.new_guess)
-                    .hint_text(format!("{}-letter guess", len))
+                    .hint_text(RichText::new(format!("{len}-letter guess")).color(p.faint))
                     .char_limit(len)
                     .font(mono(15.0))
                     .desired_width(field_width)
@@ -908,6 +1073,7 @@ impl WordApp {
                 self.new_guess_error = Some(format!("A guess needs exactly {len} letters."));
             } else {
                 self.feedback_rows.push(FeedbackRow::draft(guess, len));
+                self.recompute_auto_fills();
                 self.new_guess.clear();
                 self.new_guess_error = None;
                 self.sync_guesses_from_rows();
@@ -945,9 +1111,13 @@ impl WordApp {
 
         let mut any_changed = false;
         let mut remove_index = None;
-        let tile_size = ((ui.available_width() - 78.0 - (len.saturating_sub(1)) as f32 * 6.0)
-            / len as f32)
-            .clamp(28.0, 44.0);
+        let spacing = 4.0;
+        let row_inner = (ui.available_width() - 20.0).max(120.0);
+        let fixed = 18.0 + 30.0 + spacing * 4.0;
+        let gaps = spacing * len.saturating_sub(1) as f32;
+        let tile_size = ((row_inner - fixed - gaps) / len as f32)
+            .clamp(16.0, 44.0)
+            .floor();
 
         for index in 0..self.feedback_rows.len() {
             let row = &mut self.feedback_rows[index];
@@ -960,45 +1130,63 @@ impl WordApp {
                 .inner_margin(Margin::symmetric(10, 9))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
                         ui.label(
                             RichText::new(format!("{:02}", index + 1))
                                 .font(mono(11.0))
                                 .color(p.faint),
                         );
                         for (position, character) in row.guess.chars().enumerate() {
-                            let state = row.cells.get(position).copied().flatten();
+                            let state = row.cells.get(position).copied().unwrap_or(Cell::Gray);
                             let response = feedback_tile(ui, p, character, state, tile_size);
                             if response.clicked() {
                                 row.cells[position] = FeedbackRow::cycle_cell(state);
+                                if let Some(auto) = row.auto.get_mut(position) {
+                                    *auto = false;
+                                }
                                 row_changed = true;
+                            }
+                            let mut context_choice: Option<Cell> = None;
+                            response.context_menu(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.horizontal(|ui| {
+                                    for color in [Cell::Gray, Cell::Yellow, Cell::Green] {
+                                        let selected = state == color;
+                                        let frame = Frame::new()
+                                            .stroke(if selected {
+                                                Stroke::new(2.0_f32, p.accent)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .corner_radius(10)
+                                            .inner_margin(Margin::same(2));
+                                        let tile = frame
+                                            .show(ui, |ui| {
+                                                feedback_tile(ui, p, character, color, 30.0)
+                                            })
+                                            .inner;
+                                        if tile.clicked() {
+                                            context_choice = Some(color);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some(color) = context_choice {
+                                if row.cells[position] != color {
+                                    row.cells[position] = color;
+                                    if let Some(auto) = row.auto.get_mut(position) {
+                                        *auto = false;
+                                    }
+                                    row_changed = true;
+                                }
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, p, "×", "Remove this guess").clicked() {
+                            if icon_button(ui, p, Icon::X, "Remove this guess").clicked() {
                                 remove_index = Some(index);
                             }
                         });
-                    });
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if row.is_complete() {
-                            badge(ui, p, "Applied", p.green_soft, p.green_text);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Filters every word whose score for “{}” differs.",
-                                    row.guess
-                                ))
-                                .font(regular(11.5))
-                                .color(p.muted),
-                            );
-                        } else {
-                            badge(ui, p, "Draft", p.yellow_soft, p.yellow_text);
-                            ui.label(
-                                RichText::new("Color every tile to apply this guess.")
-                                    .font(regular(11.5))
-                                    .color(p.muted),
-                            );
-                        }
                     });
                 });
             if row_changed {
@@ -1257,20 +1445,50 @@ impl WordApp {
                         .color(p.green_text),
                 );
                 ui.add_space(4.0);
-                let cell = ((ui.available_width() - 48.0) / self.data.len as f32).clamp(32.0, 50.0);
-                let response =
-                    mini_tiles(ui, p, &word, cell, (cell * 0.11).clamp(5.0, 8.0), 0, true);
-                if response.clicked() {
-                    ui.ctx().copy_text(word.to_ascii_uppercase());
+                let fill_size = 30.0;
+                let cell = ((ui.available_width() - fill_size - 8.0 - 48.0)
+                    / self.data.len as f32)
+                    .clamp(28.0, 50.0);
+                let mut add_guess = false;
+                ui.horizontal(|ui| {
+                    let response = mini_tiles(
+                        ui,
+                        p,
+                        &word,
+                        cell,
+                        (cell * 0.11).clamp(5.0, 8.0),
+                        0,
+                        true,
+                    );
+                    if response.clicked() {
+                        ui.ctx().copy_text(word.to_ascii_uppercase());
+                        let ctx = ui.ctx().clone();
+                        self.notify(&ctx, format!("Copied {}", word.to_ascii_uppercase()));
+                    }
+                    response.on_hover_text("Click to copy the answer");
+                    if icon_button_sized(
+                        ui,
+                        p,
+                        Icon::ArrowDownToLine,
+                        "Add to guess feedback",
+                        fill_size,
+                    )
+                    .clicked()
+                    {
+                        add_guess = true;
+                    }
+                });
+                if add_guess {
                     let ctx = ui.ctx().clone();
-                    self.notify(&ctx, format!("Copied {}", word.to_ascii_uppercase()));
+                    self.fill_guess_feedback(&ctx, &word);
                 }
-                response.on_hover_text("Click to copy the answer");
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Click the tiles to copy the word.")
-                        .font(regular(12.0))
-                        .color(p.green_text),
+                    RichText::new(
+                        "Click the tiles to copy the word, or use the arrow button to add it to guess feedback.",
+                    )
+                    .font(regular(12.0))
+                    .color(p.green_text),
                 );
             });
     }
@@ -1281,7 +1499,7 @@ impl WordApp {
             let width = (ui.available_width() - 40.0).max(80.0);
             let response = ui.add(
                 TextEdit::singleline(&mut self.candidates_filter)
-                    .hint_text("Filter words, e.g. _r___")
+                    .hint_text(RichText::new("Filter words, e.g. _r___").color(p.faint))
                     .font(mono(12.5))
                     .desired_width(width)
                     .margin(Margin::symmetric(9, 6)),
@@ -1296,7 +1514,7 @@ impl WordApp {
                     .map(|character| character.to_ascii_lowercase())
                     .collect();
             }
-            let clear = icon_button(ui, p, "×", "Clear the word filter");
+            let clear = icon_button(ui, p, Icon::X, "Clear the word filter");
             if clear.clicked() {
                 self.candidates_filter.clear();
             }
@@ -1336,26 +1554,38 @@ impl WordApp {
             return;
         }
 
-        let columns = if ui.available_width() >= 360.0 { 2 } else { 1 };
-        let row_height = 37.0;
+        let cell = if self.data.len <= 5 { 24.0 } else { 21.0 };
+        let word_width = self.data.len as f32 * cell + self.data.len.saturating_sub(1) as f32 * 4.0;
+        let fill_size = 24.0;
+        let fill_gap = 4.0;
+        let item_width = word_width + fill_gap + fill_size;
+        let inner_width = (ui.available_width() - 14.0).max(120.0);
+        let column_gap = 24.0;
+        let columns = if inner_width >= 360.0 && inner_width >= item_width * 2.0 + column_gap {
+            2
+        } else {
+            1
+        };
+        let row_height = cell + 20.0;
         let row_count = filtered.len().div_ceil(columns);
         let max_height = if row_count <= 7 {
             row_count as f32 * row_height + 2.0
         } else {
             7.5 * row_height
         };
-        let inner_width = (ui.available_width() - 14.0).max(120.0);
-        let column_width = inner_width / columns as f32;
+        let column_width = ((inner_width - column_gap * columns.saturating_sub(1) as f32)
+            / columns as f32)
+            .max(item_width);
         let fixed = self.candidate_fixed_mask;
-        let cell = if self.data.len <= 5 { 24.0 } else { 21.0 };
         let mut copy_word: Option<String> = None;
+        let mut fill_guess: Option<String> = None;
 
         ScrollArea::vertical()
             .id_salt("candidate-scroll")
             .max_height(max_height)
             .auto_shrink([false, true])
             .show_rows(ui, row_height, row_count, |ui, range| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::new(column_gap, 0.0);
                 for row in range {
                     ui.horizontal(|ui| {
                         for column in 0..columns {
@@ -1367,11 +1597,23 @@ impl WordApp {
                                 Vec2::new(column_width, row_height),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = fill_gap;
                                     let response = mini_tiles(ui, p, word, cell, 4.0, fixed, true);
                                     if response.clicked() {
                                         copy_word = Some((*word).clone());
                                     }
                                     response.on_hover_text("Click to copy");
+                                    if icon_button_sized(
+                                        ui,
+                                        p,
+                                        Icon::ArrowDownToLine,
+                                        "Add to guess feedback",
+                                        fill_size,
+                                    )
+                                    .clicked()
+                                    {
+                                        fill_guess = Some((*word).clone());
+                                    }
                                 },
                             );
                         }
@@ -1379,7 +1621,10 @@ impl WordApp {
                 }
             });
 
-        if let Some(word) = copy_word {
+        if let Some(word) = fill_guess {
+            let ctx = ui.ctx().clone();
+            self.fill_guess_feedback(&ctx, &word);
+        } else if let Some(word) = copy_word {
             let ctx = ui.ctx().clone();
             ctx.copy_text(word.to_ascii_uppercase());
             self.notify(&ctx, format!("Copied {}", word.to_ascii_uppercase()));
@@ -1492,6 +1737,8 @@ impl WordApp {
 
         let mut expanded = self.expanded_guess.clone();
         let mut newly_clicked: Option<String> = None;
+        let mut fill_guess: Option<String> = None;
+        let len = self.data.len.max(1) as f32;
         for (rank, score) in scores.iter().enumerate() {
             let is_open = expanded.as_deref() == Some(score.guess.as_str());
             let fill = if rank == 0 {
@@ -1506,60 +1753,57 @@ impl WordApp {
                 .corner_radius(12)
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    let narrow = ui.available_width() < 370.0;
-                    if narrow {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}", rank + 1))
-                                    .font(mono(12.0))
-                                    .color(if rank == 0 { p.accent } else { p.muted }),
-                            );
-                            let response = mini_tiles(ui, p, &score.guess, 26.0, 4.0, 0, true);
-                            if response.clicked() {
-                                newly_clicked = Some(score.guess.clone());
-                            }
-                            response.on_hover_text("Click for the feedback breakdown");
-                        });
+                    let icon_size = 28.0;
+                    let tile_gap = 4.0;
+                    let reserve = 16.0 + icon_size * 2.0 + 6.0 * 4.0;
+                    let cell = ((ui.available_width() - reserve - (len - 1.0) * tile_gap) / len)
+                        .clamp(14.0, 26.0)
+                        .floor();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
-                            RichText::new(format!(
-                                "{:.2} bits  ·  worst case {}  ·  expected {:.1} left",
-                                score.entropy_bits, score.worst_case, score.expected_remaining
-                            ))
-                            .font(regular(11.5))
-                            .color(p.muted),
+                            RichText::new(format!("{}", rank + 1))
+                                .font(mono(12.0))
+                                .color(if rank == 0 { p.accent } else { p.muted }),
                         );
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}", rank + 1))
-                                    .font(mono(12.0))
-                                    .color(if rank == 0 { p.accent } else { p.muted }),
-                            );
-                            let response = mini_tiles(ui, p, &score.guess, 26.0, 4.0, 0, true);
-                            if response.clicked() {
-                                newly_clicked = Some(score.guess.clone());
+                        let response = mini_tiles(ui, p, &score.guess, cell, tile_gap, 0, true);
+                        if response.clicked() {
+                            newly_clicked = Some(score.guess.clone());
+                        }
+                        response.on_hover_text("Click for the feedback breakdown");
+                        if icon_button_sized(
+                            ui,
+                            p,
+                            Icon::ArrowDownToLine,
+                            "Fill into guess feedback",
+                            icon_size,
+                        )
+                        .clicked()
+                        {
+                            fill_guess = Some(score.guess.clone());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_open = self.info_open.as_deref() == Some(score.guess.as_str());
+                            let info = icon_button_sized(ui, p, Icon::Info, "", icon_size);
+                            let info = if is_open {
+                                info
+                            } else {
+                                info.on_hover_ui(|ui| guess_info_ui(ui, p, score))
+                            };
+                            if is_open {
+                                self.info_anchor = Some(info.rect);
                             }
-                            response.on_hover_text("Click for the feedback breakdown");
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.label(
-                                        RichText::new(format!("{:.2} bits", score.entropy_bits))
-                                            .font(medium(12.5))
-                                            .color(p.text),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "worst {} · {:.1} left",
-                                            score.worst_case, score.expected_remaining
-                                        ))
-                                        .font(regular(11.0))
-                                        .color(p.muted),
-                                    );
-                                });
-                            });
+                            if info.clicked() {
+                                if is_open {
+                                    self.info_open = None;
+                                    self.info_anchor = None;
+                                } else {
+                                    self.info_open = Some(score.guess.clone());
+                                    self.info_anchor = Some(info.rect);
+                                }
+                            }
                         });
-                    }
+                    });
 
                     if is_open {
                         ui.add_space(5.0);
@@ -1608,12 +1852,16 @@ impl WordApp {
             }
         }
         self.expanded_guess = expanded;
+        if let Some(guess) = fill_guess {
+            let ctx = ui.ctx().clone();
+            self.fill_guess_feedback(&ctx, &guess);
+        }
 
         if !scores.is_empty() {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(
-                    "Entropy rewards guesses that split the field evenly. Worst case is the largest group a reply could leave. Tap a guess to see its groups.",
+                    "Click a guess to see its feedback groups. Hover the info icon for its information score.",
                 )
                 .font(regular(11.5))
                 .color(p.muted),
@@ -1627,6 +1875,72 @@ impl WordApp {
 // ---------------------------------------------------------------------------
 
 impl WordApp {
+    fn show_info_popup(&mut self, ctx: &Context, p: &Palette) {
+        let Some(guess) = self.info_open.clone() else {
+            return;
+        };
+        let Some(anchor) = self.info_anchor else {
+            self.info_open = None;
+            return;
+        };
+        let score = self.rank.job.as_ref().and_then(|job| {
+            job.results()
+                .iter()
+                .find(|score| score.guess == guess)
+                .cloned()
+        });
+        let Some(score) = score else {
+            self.info_open = None;
+            return;
+        };
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.info_open = None;
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let content_width = 240.0;
+        let popup_width = content_width + 24.0;
+        let max_x = (screen.right() - popup_width - 8.0).max(screen.left() + 8.0);
+        let x = (anchor.right() - popup_width).clamp(screen.left() + 8.0, max_x);
+        let estimated_height = 136.0;
+        let below = anchor.bottom() + 6.0;
+        let above = anchor.top() - 6.0 - estimated_height;
+        let y = if below + estimated_height > screen.bottom() - 8.0 && above > screen.top() + 8.0 {
+            above
+        } else {
+            below
+        };
+        let area = egui::Area::new(egui::Id::new(("guess-info-popup", guess)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(12)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(content_width);
+                        guess_info_ui(ui, p, &score);
+                    });
+            });
+        let popup_rect = area.response.rect;
+        let clicked_outside = ctx.input(|input| {
+            input
+                .pointer
+                .any_click()
+                .then(|| input.pointer.interact_pos())
+                .flatten()
+                .is_some_and(|position| {
+                    !popup_rect.contains(position) && !anchor.contains(position)
+                })
+        });
+        if clicked_outside {
+            self.info_open = None;
+        }
+    }
+
     fn show_paste_modal(&mut self, ctx: &Context, p: &Palette) {
         if !self.paste_open {
             return;
@@ -1648,7 +1962,9 @@ impl WordApp {
                 ui.add_space(6.0);
                 ui.add(
                     TextEdit::multiline(&mut self.paste_text)
-                        .hint_text("_R___\nO_OOO\nM__MM\nV_V_V")
+                        .hint_text(
+                            RichText::new("_R___\nO_OOO\nM__MM\nV_V_V").color(p.faint),
+                        )
                         .font(mono(14.0))
                         .desired_rows(6)
                         .desired_width(f32::INFINITY)
@@ -1791,7 +2107,7 @@ impl WordApp {
                 );
                 ui.add(
                     TextEdit::multiline(&mut self.import_text)
-                        .hint_text("Paste code or link here")
+                        .hint_text(RichText::new("Paste code or link here").color(p.faint))
                         .font(mono(11.5))
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
@@ -1849,7 +2165,7 @@ impl WordApp {
                 ui.add_space(6.0);
                 ui.add(
                     TextEdit::multiline(&mut self.custom_text)
-                        .hint_text("apple\ncrane\nvroom\n…")
+                        .hint_text(RichText::new("apple\ncrane\nvroom\n…").color(p.faint))
                         .font(mono(13.0))
                         .desired_rows(8)
                         .desired_width(f32::INFINITY)
@@ -2026,6 +2342,156 @@ fn group_digits(digits: &str) -> String {
     formatted
 }
 
+/// Deduce a tile colour from the current constraints, if the clues decide it.
+fn deduced_cell(
+    constraints: &Constraints,
+    len: usize,
+    position: usize,
+    letter: u8,
+) -> Option<Cell> {
+    let letter = letter.to_ascii_lowercase();
+    let rule = constraints.rule(letter)?;
+    let allowed = rule.allowed & full_mask(len);
+    if constraints.fixed_letter(position) == Some(letter) {
+        return Some(Cell::Green);
+    }
+    if rule.min > 0 {
+        let allowed_count = allowed.count_ones() as u8;
+        if allowed_count > 0 && rule.min >= allowed_count && allowed & (1 << position) != 0 {
+            return Some(Cell::Green);
+        }
+        return Some(Cell::Yellow);
+    }
+    if rule.max == 0 {
+        return Some(Cell::Gray);
+    }
+    None
+}
+
+fn derive_feedback_clues(len: usize, feedbacks: &[GuessFeedback]) -> Vec<DerivedClue> {
+    if len == 0 || feedbacks.is_empty() {
+        return Vec::new();
+    }
+    let constraints = Constraints::build(len, &[], feedbacks);
+    let mask = full_mask(len);
+    let mut seen = [false; 26];
+    for feedback in feedbacks {
+        for &byte in feedback.guess.as_bytes() {
+            if byte.is_ascii_lowercase() {
+                seen[(byte - b'a') as usize] = true;
+            }
+        }
+    }
+    let mut derived = Vec::new();
+    for (index, present) in seen.iter().enumerate() {
+        if !present {
+            continue;
+        }
+        let letter = b'a' + index as u8;
+        let Some(rule) = constraints.rule(letter) else {
+            continue;
+        };
+        let mut fixed_positions = 0u32;
+        let mut other_fixed = 0u32;
+        for position in 0..len {
+            match constraints.fixed_letter(position) {
+                Some(fixed) if fixed == letter => fixed_positions |= 1 << position,
+                Some(_) => other_fixed |= 1 << position,
+                None => {}
+            }
+        }
+        let mut allowed = rule.allowed & mask & !other_fixed;
+        let fixed_count = fixed_positions.count_ones() as u8;
+        if fixed_count > 0 && rule.max <= fixed_count {
+            allowed &= fixed_positions;
+        }
+        let presence = if rule.max == 0 {
+            allowed = 0;
+            Presence::Absent
+        } else if rule.min >= 1 && rule.max == 1 {
+            Presence::ExactlyOnce
+        } else if rule.min >= 1 {
+            Presence::Required
+        } else {
+            if allowed == mask && rule.max >= len as u8 {
+                continue;
+            }
+            Presence::Optional
+        };
+        derived.push(DerivedClue {
+            clue: LetterClue {
+                letter,
+                allowed,
+                presence,
+            },
+            fixed: fixed_positions,
+        });
+    }
+    derived
+}
+
+fn guess_info_ui(ui: &mut Ui, p: &Palette, score: &GuessScore) {
+    ui.set_max_width(240.0);
+    ui.label(
+        RichText::new(format!("{:.2} bits", score.entropy_bits))
+            .font(semibold(12.5))
+            .color(p.text),
+    );
+    ui.label(
+        RichText::new(format!("Worst case: {} words left", score.worst_case))
+            .font(regular(12.0))
+            .color(p.muted),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Expected: {:.1} words left",
+            score.expected_remaining
+        ))
+        .font(regular(12.0))
+        .color(p.muted),
+    );
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new("Higher bits mean the guess splits the remaining words more evenly.")
+            .font(regular(11.5))
+            .color(p.faint),
+    );
+}
+
+fn two_column_layout(
+    ui: &mut Ui,
+    left_width: f32,
+    right_width: f32,
+    gap: f32,
+    add: impl FnOnce(&mut Ui, &mut Ui),
+) {
+    let top_left = ui.cursor().min;
+    let height = (ui.max_rect().bottom() - top_left.y).max(0.0);
+    let left_rect = Rect::from_min_size(top_left, Vec2::new(left_width, height));
+    let right_rect = Rect::from_min_size(
+        top_left + Vec2::new(left_width + gap, 0.0),
+        Vec2::new(right_width, height),
+    );
+    let mut left = ui.new_child(
+        UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::top_down_justified(Align::Min)),
+    );
+    left.set_width(left_width);
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::top_down_justified(Align::Min)),
+    );
+    right.set_width(right_width);
+    add(&mut left, &mut right);
+    let height = left.min_rect().height().max(right.min_rect().height());
+    ui.advance_cursor_after_rect(Rect::from_min_size(
+        top_left,
+        Vec2::new(left_width + gap + right_width, height),
+    ));
+}
+
 fn template_matches(word: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return true;
@@ -2076,28 +2542,53 @@ mod tests {
     }
 
     #[test]
-    fn feedback_rows_cycle_through_every_state_and_back() {
-        let mut state = None;
-        for expected in [
-            Some(Cell::Green),
-            Some(Cell::Yellow),
-            Some(Cell::Gray),
-            None,
-        ] {
+    fn feedback_rows_cycle_grey_yellow_green_and_back() {
+        let mut state = Cell::Gray;
+        for expected in [Cell::Yellow, Cell::Green, Cell::Gray] {
             state = FeedbackRow::cycle_cell(state);
             assert_eq!(state, expected);
         }
     }
 
     #[test]
-    fn only_complete_feedback_rows_become_constraints() {
+    fn new_feedback_rows_default_to_grey_and_become_constraints() {
         let draft = FeedbackRow::draft("crane".to_owned(), 5);
-        assert!(!draft.is_complete());
-        assert!(draft.to_feedback().is_none());
+        assert!(draft.cells.iter().all(|cell| *cell == Cell::Gray));
+        assert_eq!(draft.to_feedback().unwrap().pattern.to_string(), "XXXXX");
+    }
 
-        let mut complete = draft;
-        complete.cells = vec![Some(Cell::Gray); 5];
-        assert!(complete.is_complete());
-        assert_eq!(complete.to_feedback().unwrap().pattern.to_string(), "XXXXX");
+    #[test]
+    fn clues_deduce_green_and_yellow_cells() {
+        let clues = parse_masks("_R___\nO_OOO").unwrap();
+        let constraints = Constraints::build(5, &clues, &[]);
+        assert_eq!(deduced_cell(&constraints, 5, 1, b'r'), Some(Cell::Green));
+        assert_eq!(deduced_cell(&constraints, 5, 0, b'r'), Some(Cell::Yellow));
+        assert_eq!(deduced_cell(&constraints, 5, 0, b'o'), Some(Cell::Yellow));
+        assert_eq!(deduced_cell(&constraints, 5, 0, b'z'), None);
+    }
+
+    #[test]
+    fn feedback_generates_letter_clues_for_the_clues_tab() {
+        let feedbacks = vec![GuessFeedback::from_symbols("crane", "GYXXX").unwrap()];
+        let clues = derive_feedback_clues(5, &feedbacks);
+        let clue = |letter: u8| {
+            clues
+                .iter()
+                .find(|derived| derived.clue.letter == letter)
+                .unwrap()
+        };
+
+        let c = clue(b'c');
+        assert_eq!(c.clue.presence, Presence::Required);
+        assert_eq!(c.fixed, 1);
+        assert!(c.clue.is_allowed(0));
+
+        let r = clue(b'r');
+        assert_eq!(r.clue.presence, Presence::Required);
+        assert!(!r.clue.is_allowed(1));
+
+        let a = clue(b'a');
+        assert_eq!(a.clue.presence, Presence::Absent);
+        assert_eq!(a.clue.allowed, 0);
     }
 }

@@ -10,7 +10,13 @@
     };
   };
 
-  outputs = { self, nixpkgs, crane, rust-overlay }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      crane,
+      rust-overlay,
+    }:
     let
       system = "aarch64-darwin";
       pkgs = import nixpkgs {
@@ -42,102 +48,124 @@
         buildInputs = [ ];
       };
 
-      cargoArtifacts = craneLib.buildDepsOnly (commonArgs // {
-        pname = "wordlattice-deps";
-      });
+      cargoArtifacts = craneLib.buildDepsOnly (
+        commonArgs
+        // {
+          pname = "wordlattice-deps";
+        }
+      );
 
-      desktop = craneLib.buildPackage (commonArgs // {
-        pname = "wordlattice";
-        version = "0.1.0";
-        inherit cargoArtifacts;
-        doCheck = false;
-        cargoBuildExtraArgs = "-p wordapp --bin wordlattice";
-        installPhase = ''
-          runHook preInstall
+      desktop = craneLib.buildPackage (
+        commonArgs
+        // {
+          pname = "wordlattice";
+          version = "0.1.0";
+          inherit cargoArtifacts;
+          doCheck = false;
+          cargoBuildExtraArgs = "-p wordapp --bin wordlattice";
+          installPhase = ''
+            runHook preInstall
 
-          mkdir -p "$out/bin" "$out/Applications/Word Lattice.app/Contents/MacOS"
-          app="$out/Applications/Word Lattice.app/Contents"
-          cp target/release/wordlattice "$app/MacOS/wordlattice"
-          chmod +x "$app/MacOS/wordlattice"
+            mkdir -p "$out/bin" "$out/Applications/Word Lattice.app/Contents/MacOS"
+            app="$out/Applications/Word Lattice.app/Contents"
+            cp target/release/wordlattice "$app/MacOS/wordlattice"
+            chmod +x "$app/MacOS/wordlattice"
 
-          cat > "$app/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key><string>en</string>
-            <key>CFBundleDisplayName</key><string>Word Lattice</string>
-            <key>CFBundleExecutable</key><string>wordlattice</string>
-            <key>CFBundleIdentifier</key><string>dev.wordlattice.app</string>
-            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-            <key>CFBundleName</key><string>Word Lattice</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          PLIST
+            cat > "$app/Info.plist" <<'PLIST'
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+              <key>CFBundleDevelopmentRegion</key><string>en</string>
+              <key>CFBundleDisplayName</key><string>Word Lattice</string>
+              <key>CFBundleExecutable</key><string>wordlattice</string>
+              <key>CFBundleIdentifier</key><string>dev.wordlattice.app</string>
+              <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+              <key>CFBundleName</key><string>Word Lattice</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleShortVersionString</key><string>0.1.0</string>
+              <key>CFBundleVersion</key><string>1</string>
+              <key>LSMinimumSystemVersion</key><string>11.0</string>
+              <key>NSHighResolutionCapable</key><true/>
+            </dict>
+            </plist>
+            PLIST
 
-          ln -s "$app/MacOS/wordlattice" "$out/bin/wordlattice"
+            ln -s "$app/MacOS/wordlattice" "$out/bin/wordlattice"
 
-          runHook postInstall
-        '';
-      });
+            runHook postInstall
+          '';
+        }
+      );
 
-      webDeps = craneLib.buildDepsOnly (commonArgs // {
-        pname = "wordlattice-web-deps";
-        cargoBuildCommand = "cargoWithProfile build --target wasm32-unknown-unknown";
-        cargoBuildExtraArgs = "-p wordapp --lib";
-      });
+      webDeps = craneLib.buildDepsOnly (
+        commonArgs
+        // {
+          pname = "wordlattice-web-deps";
+          cargoBuildCommand = "cargoWithProfile build --target wasm32-unknown-unknown";
+          cargoBuildExtraArgs = "-p wordapp --lib";
+        }
+      );
 
-      web = craneLib.buildPackage (commonArgs // {
-        pname = "wordlattice-web";
-        version = "0.1.0";
-        cargoArtifacts = webDeps;
-        doCheck = false;
-        doNotPostBuildInstallCargoBinaries = true;
-        nativeBuildInputs = [ wasmBindgen ];
+      web = craneLib.buildPackage (
+        commonArgs
+        // {
+          pname = "wordlattice-web";
+          version = "0.1.0";
+          cargoArtifacts = webDeps;
+          doCheck = false;
+          doNotPostBuildInstallCargoBinaries = true;
+          nativeBuildInputs = [ wasmBindgen ];
 
-        buildPhase = ''
-          runHook preBuild
+          buildPhase = ''
+            runHook preBuild
 
-          expected="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[version = "]/, ""); print; exit}' Cargo.lock)"
-          actual="$(wasm-bindgen --version | awk '{print $2}')"
-          if [ "$expected" != "$actual" ]; then
-            echo "wasm-bindgen CLI $actual does not match Cargo.lock version $expected" >&2
-            exit 1
-          fi
+            expected="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[version = "]/, ""); print; exit}' Cargo.lock)"
+            actual="$(wasm-bindgen --version | awk '{print $2}')"
+            if [ "$expected" != "$actual" ]; then
+              echo "wasm-bindgen CLI $actual does not match Cargo.lock version $expected" >&2
+              exit 1
+            fi
 
-          cargo build --release --locked --offline --target wasm32-unknown-unknown -p wordapp --lib
-          mkdir -p dist
-          wasm-bindgen --target web --no-typescript \
-            --out-dir dist --out-name wordlattice \
-            target/wasm32-unknown-unknown/release/wordapp.wasm
-          cp -R web/. dist/
+            cargo build --release --locked --offline --target wasm32-unknown-unknown -p wordapp --lib
+            mkdir -p dist
+            wasm-bindgen --target web --no-typescript \
+              --out-dir dist --out-name wordlattice \
+              target/wasm32-unknown-unknown/release/wordapp.wasm
+            cp -R web/. dist/
 
-          runHook postBuild
-        '';
+            runHook postBuild
+          '';
 
-        installPhase = ''
-          runHook preInstall
-          mkdir -p "$out"
-          cp -R dist/. "$out/"
-          runHook postInstall
-        '';
-      });
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            cp -R dist/. "$out/"
+            runHook postInstall
+          '';
+        }
+      );
+
+      serve = pkgs.writeShellScriptBin "wordlattice-serve" ''
+        exec ${pkgs.python3}/bin/python3 -m http.server 8080 --directory "${web}"
+      '';
 
       checks = {
         inherit desktop web;
-        tests = craneLib.cargoTest (commonArgs // {
-          inherit cargoArtifacts;
-          cargoTestExtraArgs = "--release --workspace";
-        });
-        clippy = craneLib.cargoClippy (commonArgs // {
-          inherit cargoArtifacts;
-          cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
-        });
+        tests = craneLib.cargoTest (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+            cargoTestExtraArgs = "--release --workspace";
+          }
+        );
+        clippy = craneLib.cargoClippy (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+            cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+          }
+        );
         fmt = craneLib.cargoFmt { inherit src; };
       };
     in
@@ -181,8 +209,7 @@
         };
         serve = {
           type = "app";
-          program = "${pkgs.python3}/bin/python3";
-          args = [ "-m" "http.server" "8080" "--directory" "${web}" ];
+          program = "${serve}/bin/wordlattice-serve";
         };
       };
 

@@ -96,30 +96,6 @@ pub fn button(ui: &mut Ui, p: &Palette, kind: ButtonKind, label: &str, enabled: 
     .inner
 }
 
-pub fn icon_button(ui: &mut Ui, p: &Palette, glyph: &str, tooltip: &str) -> Response {
-    let response = ui
-        .scope(|ui| {
-            let visuals = ui.visuals_mut();
-            visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::TRANSPARENT);
-            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.muted);
-            visuals.widgets.hovered.weak_bg_fill = p.surface_strong;
-            visuals.widgets.hovered.bg_fill = p.surface_strong;
-            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border);
-            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
-            visuals.widgets.active.weak_bg_fill = p.surface_strong;
-
-            ui.add(
-                egui::Button::new(RichText::new(glyph).font(semibold(16.0)).color(p.muted))
-                    .min_size(Vec2::splat(32.0))
-                    .corner_radius(9),
-            )
-        })
-        .inner;
-    response.on_hover_text(tooltip)
-}
-
 pub fn brand_mark(ui: &mut Ui, p: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -166,12 +142,28 @@ fn radius(size: f32) -> CornerRadius {
 }
 
 /// A cell in a letter's clue row. Lit cells contain the letter; dark cells contain only a dot.
-pub fn clue_cell(ui: &mut Ui, p: &Palette, letter: char, allowed: bool, size: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hovered = response.hovered();
+/// Fixed cells are known to contain the letter from guess feedback.
+pub fn clue_cell(
+    ui: &mut Ui,
+    p: &Palette,
+    letter: char,
+    allowed: bool,
+    fixed: bool,
+    interactive: bool,
+    size: f32,
+) -> Response {
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), sense);
+    let hovered = interactive && response.hovered();
     let painter = ui.painter_at(rect);
 
-    let (fill, stroke) = if allowed {
+    let (fill, stroke) = if fixed {
+        (p.green_fill, Stroke::new(1.2_f32, p.green_fill))
+    } else if allowed {
         let fill = if hovered {
             Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 46)
         } else {
@@ -185,7 +177,15 @@ pub fn clue_cell(ui: &mut Ui, p: &Palette, letter: char, allowed: bool, size: f3
     };
 
     painter.rect(rect, radius(size), fill, stroke, StrokeKind::Inside);
-    if allowed {
+    if fixed {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            letter.to_ascii_uppercase().to_string(),
+            semibold(size * 0.45),
+            p.on_green,
+        );
+    } else if allowed {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -197,6 +197,12 @@ pub fn clue_cell(ui: &mut Ui, p: &Palette, letter: char, allowed: bool, size: f3
         painter.circle_filled(rect.center(), (size * 0.045).max(1.5), p.faint);
     }
 
+    if !interactive {
+        if fixed {
+            return response.on_hover_text("Fixed here by guess feedback.");
+        }
+        return response;
+    }
     let tip = if allowed {
         "Allowed here. Click to rule this cell out."
     } else {
@@ -205,51 +211,26 @@ pub fn clue_cell(ui: &mut Ui, p: &Palette, letter: char, allowed: bool, size: f3
     response.on_hover_text(tip)
 }
 
-/// A tile in the Wordle feedback editor. `None` is the unscored neutral state.
-pub fn feedback_tile(
-    ui: &mut Ui,
-    p: &Palette,
-    letter: char,
-    state: Option<Cell>,
-    size: f32,
-) -> Response {
+/// A tile in the Wordle feedback editor. Grey is the default state.
+pub fn feedback_tile(ui: &mut Ui, p: &Palette, letter: char, state: Cell, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter_at(rect);
     let corner = radius(size);
 
-    let (fill, text_color, state_stroke, state_mark) = match state {
-        None => (
-            if hovered {
-                p.surface_strong
-            } else {
-                p.surface_alt
-            },
-            p.text,
-            Stroke::new(1.2_f32, if hovered { p.accent } else { p.border_strong }),
-            None,
-        ),
-        Some(Cell::Green) => (
-            p.green_fill,
-            p.on_green,
-            Stroke::new(1.0_f32, p.green_fill),
-            Some(Cell::Green),
-        ),
-        Some(Cell::Yellow) => (
-            p.yellow_fill,
-            p.on_yellow,
-            Stroke::new(1.0_f32, p.yellow_fill),
-            Some(Cell::Yellow),
-        ),
-        Some(Cell::Gray) => (
-            p.gray_fill,
-            p.on_gray,
-            Stroke::new(1.0_f32, p.gray_fill),
-            Some(Cell::Gray),
-        ),
+    let (fill, text_color) = match state {
+        Cell::Green => (p.green_fill, p.on_green),
+        Cell::Yellow => (p.yellow_fill, p.on_yellow),
+        Cell::Gray => (p.gray_fill, p.on_gray),
     };
 
-    painter.rect(rect, corner, fill, state_stroke, StrokeKind::Inside);
+    painter.rect(
+        rect,
+        corner,
+        fill,
+        Stroke::new(1.0_f32, fill),
+        StrokeKind::Inside,
+    );
     if hovered {
         painter.rect_stroke(
             rect.shrink(1.0),
@@ -269,13 +250,12 @@ pub fn feedback_tile(
 
     let mark_center = Pos2::new(rect.right() - size * 0.2, rect.top() + size * 0.2);
     let mark_color = match state {
-        None => text_color,
-        Some(Cell::Green) => with_alpha(p.on_green, 210),
-        Some(Cell::Yellow) => with_alpha(p.on_yellow, 210),
-        Some(Cell::Gray) => with_alpha(p.on_gray, 210),
+        Cell::Green => with_alpha(p.on_green, 210),
+        Cell::Yellow => with_alpha(p.on_yellow, 210),
+        Cell::Gray => with_alpha(p.on_gray, 210),
     };
-    match state_mark {
-        Some(Cell::Green) => {
+    match state {
+        Cell::Green => {
             let r = size * 0.055;
             let stroke = Stroke::new(1.5_f32, mark_color);
             painter.line_segment(
@@ -293,7 +273,7 @@ pub fn feedback_tile(
                 stroke,
             );
         }
-        Some(Cell::Yellow) => {
+        Cell::Yellow => {
             let r = size * 0.065;
             let points = vec![
                 Pos2::new(mark_center.x, mark_center.y - r),
@@ -303,7 +283,7 @@ pub fn feedback_tile(
             ];
             painter.add(Shape::convex_polygon(points, mark_color, Stroke::NONE));
         }
-        Some(Cell::Gray) => {
+        Cell::Gray => {
             let r = size * 0.05;
             let stroke = Stroke::new(1.5_f32, mark_color);
             painter.line_segment(
@@ -321,14 +301,18 @@ pub fn feedback_tile(
                 stroke,
             );
         }
-        None => {}
     }
 
     let tip = match state {
-        None => "Not scored yet. Click for green.",
-        Some(Cell::Green) => "Green: right letter, right cell. Click for yellow.",
-        Some(Cell::Yellow) => "Yellow: in the word, wrong cell. Click for gray.",
-        Some(Cell::Gray) => "Gray: not there (or no copies left). Click to clear.",
+        Cell::Gray => {
+            "Grey: not in the word (or no copies left). Click for yellow. Right-click to pick a colour."
+        }
+        Cell::Yellow => {
+            "Yellow: in the word, wrong cell. Click for green. Right-click to pick a colour."
+        }
+        Cell::Green => {
+            "Green: right letter, right cell. Click for grey. Right-click to pick a colour."
+        }
     };
     response.on_hover_text(tip)
 }
@@ -454,17 +438,4 @@ pub fn fixed_mask(letter_at: impl Fn(usize) -> Option<u8>, len: usize) -> u32 {
 pub fn divider(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0, p.border);
-}
-
-pub fn badge(ui: &mut Ui, _p: &Palette, text: &str, fill: Color32, text_color: Color32) {
-    Frame::new()
-        .fill(fill)
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).font(medium(11.5)).color(text_color))
-                    .selectable(false),
-            );
-        });
 }
