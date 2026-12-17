@@ -17,11 +17,12 @@ pub enum ButtonKind {
 }
 
 pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let margin = if ui.available_width() < 380.0 { 12 } else { 20 };
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(18)
-        .inner_margin(Margin::same(20))
+        .inner_margin(Margin::same(margin))
         .show(ui, add)
         .inner
 }

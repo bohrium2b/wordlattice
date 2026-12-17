@@ -750,7 +750,11 @@ impl eframe::App for WordApp {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                         let total_width = ui.available_width();
                         let max_width = 1280.0;
-                        let side_pad = ((total_width - max_width) / 2.0).max(16.0);
+                        let side_pad = if total_width < 420.0 {
+                            10.0
+                        } else {
+                            ((total_width - max_width) / 2.0).max(16.0)
+                        };
                         let content_width = (total_width - side_pad * 2.0).max(160.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -811,49 +815,73 @@ impl eframe::App for WordApp {
 
 impl WordApp {
     fn header(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.horizontal(|ui| {
-            brand_mark(ui, p);
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(
-                    RichText::new("Word Lattice")
-                        .font(semibold(23.0))
-                        .color(p.text),
-                );
-                if ui.available_width() > 180.0 {
+        let compact = ui.available_width() < 560.0;
+        if compact {
+            ui.horizontal(|ui| {
+                brand_mark(ui, p);
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        RichText::new("Word Lattice")
+                            .font(semibold(23.0))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Clue-first Wordle workbench")
+                            .font(regular(12.0))
+                            .color(p.muted),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| self.header_controls(ui, p));
+        } else {
+            ui.horizontal(|ui| {
+                brand_mark(ui, p);
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        RichText::new("Word Lattice")
+                            .font(semibold(23.0))
+                            .color(p.text),
+                    );
                     ui.label(
                         RichText::new("Clue-first Wordle workbench")
                             .font(regular(12.5))
                             .color(p.muted),
                     );
-                }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.header_controls(ui, p);
+                });
             });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (theme_icon, theme_tip) = match self.data.theme {
-                    ThemeMode::Light => (Icon::Sun, "Switch to the dark theme"),
-                    ThemeMode::Dark => (Icon::Moon, "Switch to the light theme"),
-                };
-                if icon_button_sized(ui, p, theme_icon, theme_tip, 34.0).clicked() {
-                    self.data.theme = self.data.theme.toggled();
-                }
-                if button(ui, p, ButtonKind::Secondary, "Share", true).clicked() {
-                    self.share_open = true;
-                    self.share_error = None;
-                    self.import_text.clear();
-                }
-                if button(ui, p, ButtonKind::Secondary, "Example", true)
-                    .on_hover_text("Load _R___ / O_OOO / M__MM / V_V_V, which leaves VROOM")
-                    .clicked()
-                {
-                    let ctx = ui.ctx().clone();
-                    self.load_example(&ctx);
-                }
-            });
-        });
+        }
         ui.add_space(12.0);
         divider(ui, p);
+    }
+
+    fn header_controls(&mut self, ui: &mut Ui, p: &Palette) {
+        let (theme_icon, theme_tip) = match self.data.theme {
+            ThemeMode::Light => (Icon::Sun, "Switch to the dark theme"),
+            ThemeMode::Dark => (Icon::Moon, "Switch to the light theme"),
+        };
+        if icon_button_sized(ui, p, theme_icon, theme_tip, 34.0).clicked() {
+            self.data.theme = self.data.theme.toggled();
+        }
+        if button(ui, p, ButtonKind::Secondary, "Share", true).clicked() {
+            self.share_open = true;
+            self.share_error = None;
+            self.import_text.clear();
+        }
+        if button(ui, p, ButtonKind::Secondary, "Example", true)
+            .on_hover_text("Load _R___ / O_OOO / M__MM / V_V_V, which leaves VROOM")
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.load_example(&ctx);
+        }
     }
 
     fn footer(&self, ui: &mut Ui, p: &Palette) {
@@ -1413,72 +1441,48 @@ impl WordApp {
     }
 
     fn possibilities_header(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.horizontal(|ui| {
+        let mut choice = self.data.dictionary;
+        let mut open_custom = false;
+        if ui.available_width() < 300.0 {
             ui.label(
                 RichText::new("Possibilities")
                     .font(semibold(20.0))
                     .color(p.text),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let selected = format!(
-                    "{} · {}",
-                    self.dictionary_subtitle(),
-                    count(self.answer_source().len())
-                );
-                let mut choice = self.data.dictionary;
-                let mut open_custom = false;
-                ui.scope(|ui| {
-                    ComboBox::from_id_salt("dictionary-choice")
-                        .selected_text(RichText::new(selected).font(medium(12.0)).color(p.text))
-                        .width(178.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut choice,
-                                DictionaryChoice::Answers,
-                                format!("Wordle answers · {}", count(official_answers().len())),
-                            );
-                            ui.selectable_value(
-                                &mut choice,
-                                DictionaryChoice::Guesses,
-                                format!("Accepted guesses · {}", count(official_guesses().len())),
-                            );
-                            if !self.data.custom_words.is_empty() {
-                                ui.selectable_value(
-                                    &mut choice,
-                                    DictionaryChoice::Custom,
-                                    format!(
-                                        "Custom list · {}",
-                                        count(self.data.custom_words.len())
-                                    ),
-                                );
-                            }
-                            ui.separator();
-                            if ui
-                                .selectable_label(false, "Load custom word list…")
-                                .clicked()
-                            {
-                                open_custom = true;
-                            }
-                        });
-                });
-                if open_custom {
-                    self.custom_open = true;
-                    self.custom_error = None;
-                    self.custom_len = self.data.len;
-                    if self.custom_text.is_empty() {
-                        self.custom_text = self
-                            .data
-                            .custom_words
-                            .iter()
-                            .map(|word| format!("{word}\n"))
-                            .collect();
-                    }
-                } else if choice != self.data.dictionary {
-                    let ctx = ui.ctx().clone();
-                    self.set_dictionary(choice, &ctx);
-                }
+            ui.add_space(4.0);
+            let width = ui.available_width().clamp(140.0, 220.0);
+            ui.horizontal(|ui| {
+                self.dictionary_combo(ui, p, &mut choice, &mut open_custom, width);
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Possibilities")
+                        .font(semibold(20.0))
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let width = 178.0_f32.min(ui.available_width()).max(120.0);
+                    self.dictionary_combo(ui, p, &mut choice, &mut open_custom, width);
+                });
+            });
+        }
+        if open_custom {
+            self.custom_open = true;
+            self.custom_error = None;
+            self.custom_len = self.data.len;
+            if self.custom_text.is_empty() {
+                self.custom_text = self
+                    .data
+                    .custom_words
+                    .iter()
+                    .map(|word| format!("{word}\n"))
+                    .collect();
+            }
+        } else if choice != self.data.dictionary {
+            let ctx = ui.ctx().clone();
+            self.set_dictionary(choice, &ctx);
+        }
         ui.add_space(2.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -1513,6 +1517,52 @@ impl WordApp {
                 .font(regular(12.5))
                 .color(p.muted),
             );
+        });
+    }
+
+    fn dictionary_combo(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        choice: &mut DictionaryChoice,
+        open_custom: &mut bool,
+        width: f32,
+    ) {
+        let selected = format!(
+            "{} · {}",
+            self.dictionary_subtitle(),
+            count(self.answer_source().len())
+        );
+        ui.scope(|ui| {
+            ComboBox::from_id_salt("dictionary-choice")
+                .selected_text(RichText::new(selected).font(medium(12.0)).color(p.text))
+                .width(width)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        choice,
+                        DictionaryChoice::Answers,
+                        format!("Wordle answers · {}", count(official_answers().len())),
+                    );
+                    ui.selectable_value(
+                        choice,
+                        DictionaryChoice::Guesses,
+                        format!("Accepted guesses · {}", count(official_guesses().len())),
+                    );
+                    if !self.data.custom_words.is_empty() {
+                        ui.selectable_value(
+                            choice,
+                            DictionaryChoice::Custom,
+                            format!("Custom list · {}", count(self.data.custom_words.len())),
+                        );
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(false, "Load custom word list…")
+                        .clicked()
+                    {
+                        *open_custom = true;
+                    }
+                });
         });
     }
 
@@ -1725,12 +1775,18 @@ impl WordApp {
             return;
         }
 
-        let cell = if self.data.len <= 5 { 24.0 } else { 21.0 };
-        let word_width = self.data.len as f32 * cell + self.data.len.saturating_sub(1) as f32 * 4.0;
+        let len = self.data.len.max(1);
         let fill_size = 24.0;
         let fill_gap = 4.0;
-        let item_width = word_width + fill_gap + fill_size;
         let inner_width = (ui.available_width() - 14.0).max(120.0);
+        let gaps = 4.0 * len.saturating_sub(1) as f32;
+        let max_cell = if len <= 5 { 24.0 } else { 21.0 };
+        let min_cell = if len > 8 { 4.0 } else { 10.0 };
+        let cell = ((inner_width - fill_size - fill_gap - gaps) / len as f32)
+            .clamp(min_cell, max_cell)
+            .floor();
+        let word_width = len as f32 * cell + gaps;
+        let item_width = word_width + fill_gap + fill_size;
         let column_gap = 24.0;
         let columns = if inner_width >= 360.0 && inner_width >= item_width * 2.0 + column_gap {
             2
@@ -1864,19 +1920,19 @@ impl WordApp {
             return;
         }
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Next guesses")
-                    .font(semibold(16.0))
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.data.remaining_only {
-                    "Remaining words"
-                } else {
-                    "Any accepted guess"
-                };
-                if button(ui, p, ButtonKind::Secondary, label, true)
+        let pool_label = if self.data.remaining_only {
+            "Remaining words"
+        } else {
+            "Any accepted guess"
+        };
+        if ui.available_width() < 310.0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Next guesses")
+                        .font(semibold(16.0))
+                        .color(p.text),
+                );
+                if button(ui, p, ButtonKind::Secondary, pool_label, true)
                     .on_hover_text(
                         "Switch the guess pool: every accepted guess, or only words still possible",
                     )
@@ -1885,7 +1941,25 @@ impl WordApp {
                     self.toggle_remaining_only();
                 }
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Next guesses")
+                        .font(semibold(16.0))
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, p, ButtonKind::Secondary, pool_label, true)
+                        .on_hover_text(
+                            "Switch the guess pool: every accepted guess, or only words still possible",
+                        )
+                        .clicked()
+                    {
+                        self.toggle_remaining_only();
+                    }
+                });
+            });
+        }
 
         if let Some(note) = self.rank.cached_note.as_deref() {
             ui.label(RichText::new(note).font(regular(11.0)).color(p.muted));
@@ -2006,11 +2080,12 @@ impl WordApp {
                 .corner_radius(12)
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    let icon_size = 28.0;
-                    let tile_gap = 4.0;
+                    let narrow_row = ui.available_width() < 260.0;
+                    let icon_size = if narrow_row { 24.0 } else { 28.0 };
+                    let tile_gap = if narrow_row { 3.0 } else { 4.0 };
                     let reserve = 16.0 + icon_size * 2.0 + 6.0 * 4.0;
                     let cell = ((ui.available_width() - reserve - (len - 1.0) * tile_gap) / len)
-                        .clamp(14.0, 26.0)
+                        .clamp(10.0, 26.0)
                         .floor();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2064,19 +2139,17 @@ impl WordApp {
                         groups.sort_by(|left, right| {
                             right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Splits {} words into {} feedback groups. Largest:",
-                                    count(self.candidates.len()),
-                                    score.buckets.len()
-                                ))
-                                .font(regular(11.5))
-                                .color(p.muted),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(format!(
+                                "Splits {} words into {} feedback groups. Largest:",
+                                count(self.candidates.len()),
+                                score.buckets.len()
+                            ))
+                            .font(regular(11.5))
+                            .color(p.muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                             ui.label(
                                 RichText::new(format!(
                                     "Expected {:.2} guesses total",
@@ -2085,41 +2158,105 @@ impl WordApp {
                                 .font(semibold(11.5))
                                 .color(p.text),
                             );
-                            expected_guesses_bar(ui, p, score.expected_guesses, 6.0, 78.0, 5.0);
+                            expected_guesses_bar(ui, p, score.expected_guesses, 6.0, 72.0, 5.0);
                         });
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
-                            for (pattern, count) in groups.iter().take(8) {
-                                let future = expected_guesses_after_group(*pattern, *count);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    pattern_row(ui, p, &score.guess, *pattern, 19.0);
-                                    ui.label(
-                                        RichText::new(format!("×{count}"))
-                                            .font(mono(11.0))
-                                            .color(p.muted),
+                        ui.add_space(4.0);
+                        let shown_groups: Vec<(Pattern, usize)> =
+                            groups.iter().take(8).copied().collect();
+                        let gap = 8.0;
+                        let available = ui.available_width().max(1.0);
+                        let min_group = 138.0;
+                        let columns = (((available + gap) / (min_group + gap)).floor() as usize)
+                            .clamp(1, 4);
+                        let group_width = ((available - gap * (columns as f32 - 1.0))
+                            / columns as f32)
+                            .clamp(80.0, available);
+                        let pattern_len = score.guess.chars().count().max(1) as f32;
+                        let min_cell = if pattern_len > 8.0 { 4.0 } else { 8.0 };
+                        for row in shown_groups.chunks(columns) {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (pattern, count) in row {
+                                    let future = expected_guesses_after_group(*pattern, *count);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(group_width, 70.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(group_width);
+                                            Frame::new()
+                                                .fill(p.surface)
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .corner_radius(9)
+                                                .inner_margin(Margin::symmetric(7, 6))
+                                                .show(ui, |ui| {
+                                                    let inner = (group_width - 14.0).max(24.0);
+                                                    ui.set_width(inner);
+                                                    let cell = ((inner
+                                                        - 32.0
+                                                        - 2.0 * (pattern_len - 1.0))
+                                                        / pattern_len)
+                                                        .clamp(min_cell, 18.0)
+                                                        .floor();
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        pattern_row(
+                                                            ui,
+                                                            p,
+                                                            &score.guess,
+                                                            *pattern,
+                                                            cell,
+                                                        );
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "×{count}"
+                                                                    ))
+                                                                    .font(mono(10.5))
+                                                                    .color(p.muted),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(4.0);
+                                                    expected_guesses_bar(
+                                                        ui,
+                                                        p,
+                                                        future,
+                                                        6.0,
+                                                        ui.available_width().max(20.0),
+                                                        5.0,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{:.2} more expected guesses for this group",
+                                                        future
+                                                    ));
+                                                    ui.add_space(2.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "≈{future:.1} more"
+                                                            ))
+                                                            .font(regular(10.5))
+                                                            .color(p.faint),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                        },
                                     );
-                                    expected_guesses_bar(ui, p, future, 6.0, 34.0, 4.0)
-                                        .on_hover_text(format!(
-                                            "{:.2} more expected guesses for this group",
-                                            future
-                                        ));
-                                    ui.label(
-                                        RichText::new(format!("{future:.1}"))
-                                            .font(mono(10.5))
-                                            .color(p.faint),
-                                    );
-                                });
-                            }
-                            if groups.len() > 8 {
-                                ui.label(
-                                    RichText::new(format!("+{} more", groups.len() - 8))
-                                        .font(regular(11.5))
-                                        .color(p.faint),
-                                );
-                            }
-                        });
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if groups.len() > 8 {
+                            ui.label(
+                                RichText::new(format!("+{} more", groups.len() - 8))
+                                    .font(regular(11.5))
+                                    .color(p.faint),
+                            );
+                        }
                     }
                 });
             ui.add_space(5.0);
@@ -2174,7 +2311,7 @@ impl WordApp {
             return;
         }
         let screen = ctx.screen_rect();
-        let content_width = 240.0;
+        let content_width = (screen.width() - 40.0).clamp(180.0, 240.0);
         let popup_width = content_width + 24.0;
         let max_x = (screen.right() - popup_width - 8.0).max(screen.left() + 8.0);
         let x = (anchor.right() - popup_width).clamp(screen.left() + 8.0, max_x);
@@ -2732,7 +2869,14 @@ fn guess_info_ui(ui: &mut Ui, p: &Palette, score: &GuessScore) {
             .font(semibold(12.5))
             .color(p.text),
     );
-    expected_guesses_bar(ui, p, score.expected_guesses, 6.0, 216.0, 6.0);
+    expected_guesses_bar(
+        ui,
+        p,
+        score.expected_guesses,
+        6.0,
+        ui.available_width().clamp(120.0, 216.0),
+        6.0,
+    );
     ui.label(
         RichText::new("Estimated total guesses from here, including this guess.")
             .font(regular(11.0))
