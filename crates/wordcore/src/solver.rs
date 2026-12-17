@@ -4,7 +4,21 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::constraints::Constraints;
-use crate::wordle::{score_bytes, validate_word, Pattern, MAX_WORD_LEN};
+use crate::ranking;
+use crate::wordle::{validate_word, Pattern, MAX_WORD_LEN};
+
+/// Number of top greedy guesses evaluated by [`RankingMode::Lookahead`].
+pub const LOOKAHEAD_WINDOW: usize = ranking::LOOKAHEAD_WINDOW;
+
+/// Guess-ranking strategy.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RankingMode {
+    /// Fast one-ply entropy ranking with candidate-answer tie-breaking.
+    #[default]
+    Greedy,
+    /// Cheap one-step lookahead over the top greedy guesses.
+    Lookahead,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuessScore {
@@ -48,60 +62,106 @@ pub fn score_guess(guess: &str, answers: &[String]) -> Option<GuessScore> {
 /// Score a guess against answers that are already known to be valid and equally long.
 fn score_validated(guess: &str, answers: &[String]) -> Option<GuessScore> {
     let len = answers.first()?.len();
-    let pattern_count = 3usize.pow(len as u32);
-    let mut counts = vec![0usize; pattern_count];
-    let guess_bytes = guess.as_bytes();
-    for answer in answers {
-        let pattern = score_bytes(guess_bytes, answer.as_bytes());
-        counts[pattern.code() as usize] += 1;
-    }
-
-    let total = answers.len() as f64;
-    let mut entropy_bits = 0.0f64;
-    let mut expected_remaining = 0.0f64;
-    let mut worst_case = 0usize;
-    let mut buckets = Vec::new();
-
-    for (code, count) in counts.into_iter().enumerate() {
-        if count == 0 {
-            continue;
-        }
-        let count_f = count as f64;
-        let probability = count_f / total;
-        entropy_bits -= probability * probability.log2();
-        expected_remaining += probability * count_f;
-        worst_case = worst_case.max(count);
-        buckets.push((Pattern::from_code(code as u32, len), count));
-    }
-
+    let summary = ranking::greedy_summary(guess, answers);
     Some(GuessScore {
         guess: guess.to_owned(),
-        entropy_bits: entropy_bits + 0.0,
-        expected_remaining,
-        worst_case,
-        buckets,
+        entropy_bits: summary.entropy_bits,
+        expected_remaining: summary.expected_remaining,
+        worst_case: summary.worst_case,
+        buckets: summary
+            .buckets
+            .into_iter()
+            .map(|(code, count)| (Pattern::from_code(code, len), count))
+            .collect(),
     })
 }
 
-fn compare_scores(left: &GuessScore, right: &GuessScore) -> Ordering {
+fn compare_scores(left: &GuessScore, right: &GuessScore, answers: &HashSet<String>) -> Ordering {
     right
         .entropy_bits
         .total_cmp(&left.entropy_bits)
         .then_with(|| left.worst_case.cmp(&right.worst_case))
         .then_with(|| left.expected_remaining.total_cmp(&right.expected_remaining))
+        // When a probe and a possible answer give the same information, prefer the
+        // answer: it can finish the puzzle now instead of spending a guess on a probe.
+        .then_with(|| {
+            answers
+                .contains(&right.guess)
+                .cmp(&answers.contains(&left.guess))
+        })
         .then_with(|| left.guess.cmp(&right.guess))
 }
 
-/// Rank every compatible guess in one call. For UI use, prefer [`RankingJob`].
+/// Rank every compatible guess in one call with greedy ranking. For UI use, prefer [`RankingJob`].
 pub fn rank_guesses(answers: &[String], guesses: &[String], limit: usize) -> Vec<GuessScore> {
     let job = RankingJob::new(answers, guesses, limit);
     job.finish()
+}
+
+/// Rank guesses with the selected strategy.
+///
+/// `RankingMode::Lookahead` first keeps the top [`LOOKAHEAD_WINDOW`] greedy
+/// guesses, then reorders them by a cheap one-step lookahead cost. It is much
+/// faster than a full decision-tree search but plays closer to the leaderboard
+/// tree-search solvers than greedy ranking.
+pub fn rank_guesses_with(
+    answers: &[String],
+    guesses: &[String],
+    limit: usize,
+    mode: RankingMode,
+) -> Vec<GuessScore> {
+    match mode {
+        RankingMode::Greedy => rank_guesses(answers, guesses, limit),
+        RankingMode::Lookahead => rank_guesses_lookahead(answers, guesses, limit),
+    }
+}
+
+fn rank_guesses_lookahead(answers: &[String], guesses: &[String], limit: usize) -> Vec<GuessScore> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let valid_answers = valid_answers(answers);
+    if valid_answers.is_empty() {
+        return Vec::new();
+    }
+    let window = LOOKAHEAD_WINDOW.max(limit);
+    let prefetched = RankingJob::new(answers, guesses, window).finish();
+    if prefetched.is_empty() {
+        return prefetched;
+    }
+    let mut scored: Vec<(f64, GuessScore)> = prefetched
+        .into_iter()
+        .map(|score| {
+            let cost = ranking::lookahead_cost(&score.guess, &valid_answers);
+            (cost, score)
+        })
+        .collect();
+    scored.sort_by(|left, right| left.0.total_cmp(&right.0));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, score)| score).collect()
+}
+
+fn valid_answers(answers: &[String]) -> Vec<String> {
+    let len = answers.first().map(String::len).unwrap_or(0);
+    if len == 0 || len > MAX_WORD_LEN {
+        return Vec::new();
+    }
+    answers
+        .iter()
+        .filter(|answer| {
+            answer.len() == len
+                && validate_word(answer).is_ok()
+                && answer.bytes().all(|byte| byte.is_ascii_lowercase())
+        })
+        .cloned()
+        .collect()
 }
 
 /// A cancellable ranking computation that can be advanced a bounded number of pairs at a time.
 #[derive(Clone, Debug)]
 pub struct RankingJob {
     answers: Vec<String>,
+    answer_set: HashSet<String>,
     guesses: Vec<String>,
     next_guess: usize,
     limit: usize,
@@ -110,20 +170,8 @@ pub struct RankingJob {
 
 impl RankingJob {
     pub fn new(answers: &[String], guesses: &[String], limit: usize) -> Self {
-        let len = answers.first().map(String::len).unwrap_or(0);
-        let valid_answers: Vec<String> = if len == 0 || len > MAX_WORD_LEN {
-            Vec::new()
-        } else {
-            answers
-                .iter()
-                .filter(|answer| {
-                    answer.len() == len
-                        && validate_word(answer).is_ok()
-                        && answer.bytes().all(|byte| byte.is_ascii_lowercase())
-                })
-                .cloned()
-                .collect()
-        };
+        let valid_answers = valid_answers(answers);
+        let len = valid_answers.first().map(String::len).unwrap_or(0);
 
         let mut seen = HashSet::new();
         let valid_guesses: Vec<String> = guesses
@@ -137,8 +185,11 @@ impl RankingJob {
             .cloned()
             .collect();
 
+        let answer_set = valid_answers.iter().cloned().collect();
+
         Self {
             answers: valid_answers,
+            answer_set,
             guesses: if limit == 0 {
                 Vec::new()
             } else {
@@ -180,7 +231,9 @@ impl RankingJob {
             let index = self.next_guess;
             if let Some(score) = score_validated(&self.guesses[index], &self.answers) {
                 self.best.push(score);
-                self.best.sort_by(compare_scores);
+                let answer_set = &self.answer_set;
+                self.best
+                    .sort_by(|left, right| compare_scores(left, right, answer_set));
                 self.best.truncate(self.limit);
             }
             self.next_guess += 1;

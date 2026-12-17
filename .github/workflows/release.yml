@@ -1,0 +1,108 @@
+name: Build and release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - system: x86_64-darwin
+            runner: macos-15-intel
+          - system: aarch64-darwin
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - name: Build desktop package
+        run: nix build .#packages.${{ matrix.system }}.default --print-build-logs
+      - name: Package desktop artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if [ -d result/Applications ]; then
+            tar -czf "artifacts/wordlattice-${{ matrix.system }}.tar.gz" -C result bin Applications
+          else
+            tar -czf "artifacts/wordlattice-${{ matrix.system }}.tar.gz" -C result bin
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wordlattice-${{ matrix.system }}
+          path: artifacts/wordlattice-${{ matrix.system }}.tar.gz
+          if-no-files-found: error
+
+  web:
+    name: Web bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - name: Build web package
+        run: nix build .#packages.x86_64-linux.web --print-build-logs
+      - name: Package web artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          tar -czf artifacts/wordlattice-web.tar.gz -C result .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wordlattice-web
+          path: artifacts/wordlattice-web.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows build (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: allow
+      - name: Build desktop app
+        run: cargo build --release --locked -p wordapp --bin wordlattice
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Copy-Item target/release/wordlattice.exe artifacts/wordlattice.exe
+          Compress-Archive -Path artifacts/wordlattice.exe -DestinationPath artifacts/wordlattice-x86_64-windows.zip
+          Remove-Item artifacts/wordlattice.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wordlattice-x86_64-windows
+          path: artifacts/wordlattice-x86_64-windows.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - desktop
+      - web
+      - windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true

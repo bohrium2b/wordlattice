@@ -198,29 +198,5 @@ pub(crate) fn validate_word(word: &str) -> Result<(), ScoreError> {
 pub(crate) fn score_bytes(guess: &[u8], answer: &[u8]) -> Pattern {
     debug_assert_eq!(guess.len(), answer.len());
     debug_assert!(guess.len() <= MAX_WORD_LEN);
-
-    let mut remaining = [0u8; 26];
-    let mut digits = [0u8; MAX_WORD_LEN];
-
-    for index in 0..guess.len() {
-        if guess[index] == answer[index] {
-            digits[index] = 2;
-        } else {
-            remaining[(answer[index] - b'a') as usize] += 1;
-        }
-    }
-
-    let mut code = 0u32;
-    for index in 0..guess.len() {
-        if digits[index] != 2 {
-            let letter = (guess[index] - b'a') as usize;
-            if remaining[letter] > 0 {
-                remaining[letter] -= 1;
-                digits[index] = 1;
-            }
-        }
-        code += (digits[index] as u32) * POW3[index];
-    }
-
-    Pattern::from_code(code, guess.len())
+    Pattern::from_code(crate::ranking::score_code(guess, answer), guess.len())
 }

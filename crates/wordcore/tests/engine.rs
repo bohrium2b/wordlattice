@@ -1,8 +1,14 @@
+use std::collections::HashMap;
+
 use wordcore::{
+    book::{
+        cached_guess, cached_recommendations, starter_ranking, starter_rankings, starters,
+        BookUniverse,
+    },
     clues::{parse_masks, LetterClue, Presence},
     constraints::{Constraints, GuessFeedback},
     dictionary::{official_answers, official_guesses, parse_words},
-    solver::{filter_words, rank_guesses, score_guess, RankingJob},
+    solver::{filter_words, rank_guesses, rank_guesses_with, score_guess, RankingJob, RankingMode},
     wordle::{score, Cell, Pattern},
 };
 
@@ -245,6 +251,22 @@ fn guess_scores_partition_every_answer_once() {
 }
 
 #[test]
+fn ranking_prefers_a_candidate_answer_when_information_is_equal() {
+    let answers = strings(&["crane", "slate"]);
+    let guesses = strings(&["blast", "crane"]);
+
+    // Both guesses split the two answers into two singleton buckets, so entropy,
+    // worst case, and expected remaining words are identical. "blast" sorts first,
+    // but "crane" is a still-possible answer and must rank above it.
+    let ranked = rank_guesses(&answers, &guesses, 2);
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].guess, "crane");
+    assert_eq!(ranked[0].entropy_bits, 1.0);
+    assert_eq!(ranked[1].guess, "blast");
+    assert_eq!(ranked[0].entropy_bits, ranked[1].entropy_bits);
+}
+
+#[test]
 fn ranking_prefers_the_guess_that_separates_all_answers() {
     let answers = strings(&["crane", "slate", "crate", "trace"]);
     let guesses = strings(&["crane", "slate", "trace", "adieu"]);
@@ -311,6 +333,171 @@ fn ranking_job_handles_empty_inputs() {
 }
 
 #[test]
+fn lookahead_ranking_matches_greedy_with_default_and_respects_limit() {
+    let answers = official_answers()[..60].to_vec();
+    let guesses = official_guesses()[..160].to_vec();
+
+    let greedy = rank_guesses_with(&answers, &guesses, 5, RankingMode::Greedy);
+    let default_mode = rank_guesses_with(&answers, &guesses, 5, RankingMode::default());
+    assert_eq!(greedy, default_mode);
+    assert_eq!(greedy, rank_guesses(&answers, &guesses, 5));
+
+    let lookahead = rank_guesses_with(&answers, &guesses, 5, RankingMode::Lookahead);
+    assert_eq!(lookahead.len(), 5);
+    assert!(lookahead.iter().all(|score| guesses.contains(&score.guess)));
+    assert!(rank_guesses_with(&answers, &guesses, 0, RankingMode::Lookahead).is_empty());
+}
+
+#[test]
+fn opening_book_lists_expected_starters_and_rejects_wrong_paths() {
+    assert_eq!(
+        starters(BookUniverse::Answers),
+        vec![
+            "adieu", "audio", "crane", "crate", "raise", "salet", "slate", "stare", "trace",
+            "train", "trope"
+        ]
+    );
+    assert_eq!(
+        starters(BookUniverse::Accepted),
+        vec!["adieu", "salet", "soare"]
+    );
+
+    for universe in [BookUniverse::Answers, BookUniverse::Accepted] {
+        for starter in starters(universe) {
+            assert_eq!(cached_guess(universe, starter, &[]), Some(starter));
+        }
+    }
+
+    assert_eq!(cached_guess(BookUniverse::Answers, "zzzzz", &[]), None);
+    let pattern = score("soare", "crane").unwrap();
+    assert_eq!(
+        cached_guess(BookUniverse::Answers, "salet", &[("soare", pattern)]),
+        None
+    );
+}
+
+#[test]
+fn opening_book_answers_trees_solve_every_official_answer() {
+    let answers = official_answers();
+    for starter in starters(BookUniverse::Answers) {
+        for answer in answers {
+            let mut history: Vec<(&str, Pattern)> = Vec::new();
+            let mut solved = false;
+            for _ in 0..8 {
+                let Some(guess) = cached_guess(BookUniverse::Answers, starter, &history) else {
+                    break;
+                };
+                if guess == answer {
+                    solved = true;
+                    break;
+                }
+                let pattern = score(guess, answer).unwrap();
+                history.push((guess, pattern));
+            }
+            assert!(
+                solved,
+                "cached {starter} tree did not solve {answer}: {history:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opening_book_answers_recommendations_include_a_ranked_second_guess() {
+    let answers = official_answers();
+    let pattern = answers
+        .iter()
+        .map(|answer| score("salet", answer).unwrap())
+        .find(|pattern| {
+            answers
+                .iter()
+                .filter(|answer| score("salet", answer).unwrap() == *pattern)
+                .count()
+                > 1
+        })
+        .expect("salet has a multi-answer feedback bucket");
+    let history = [("salet", pattern)];
+    let recommendations = cached_recommendations(BookUniverse::Answers, "salet", &history, 2);
+
+    assert_eq!(recommendations.len(), 2);
+    assert_ne!(recommendations[0], recommendations[1]);
+    assert_eq!(
+        cached_guess(BookUniverse::Answers, "salet", &history),
+        Some(recommendations[0])
+    );
+}
+
+#[test]
+fn accepted_book_entry_matches_lookahead_ranking() {
+    let guesses = official_guesses();
+    let answers = official_answers();
+    let answer = guesses
+        .iter()
+        .find(|word| !answers.contains(word))
+        .expect("accepted list has words outside the answer list");
+    let first = score("salet", answer).unwrap();
+    assert_ne!(first.to_string(), "GGGGG");
+
+    let bucket: Vec<String> = guesses
+        .iter()
+        .filter(|candidate| score("salet", candidate).unwrap() == first)
+        .cloned()
+        .collect();
+    let ranked = rank_guesses_with(&bucket, guesses, 2, RankingMode::Lookahead);
+    let history = [("salet", first)];
+    let cached = cached_recommendations(BookUniverse::Accepted, "salet", &history, 2);
+
+    assert_eq!(cached.len(), 2);
+    assert_eq!(cached[0], ranked[0].guess.as_str());
+    assert_eq!(cached[1], ranked[1].guess.as_str());
+    assert_eq!(
+        cached_guess(BookUniverse::Accepted, "salet", &history),
+        Some(ranked[0].guess.as_str())
+    );
+    assert!(
+        cached_recommendations(BookUniverse::Accepted, "salet", &[("wrong", first)], 2).is_empty()
+    );
+}
+
+#[test]
+fn starter_rankings_are_sorted_by_expected_guesses_and_match_histograms() {
+    let rankings = starter_rankings();
+    assert_eq!(rankings.len(), starters(BookUniverse::Answers).len());
+    assert_eq!(rankings.len(), 11);
+    let mut names: Vec<&str> = rankings.iter().map(|ranking| ranking.starter).collect();
+    names.sort_unstable();
+    assert_eq!(names, starters(BookUniverse::Answers));
+
+    for (index, ranking) in rankings.iter().enumerate() {
+        assert_eq!(ranking.rank as usize, index + 1);
+        assert_eq!(ranking.answers as usize, official_answers().len());
+        assert_eq!(
+            ranking
+                .histogram
+                .iter()
+                .map(|&count| count as u64)
+                .sum::<u64>(),
+            ranking.answers as u64
+        );
+        let total: u64 = ranking
+            .histogram
+            .iter()
+            .enumerate()
+            .map(|(bucket, &count)| (bucket as u64 + 1) * count as u64)
+            .sum();
+        assert_eq!(ranking.total_guesses, total);
+        assert!((ranking.expected_guesses - total as f64 / ranking.answers as f64).abs() < 1e-12);
+        assert!((ranking.expected_after_opening - (ranking.expected_guesses - 1.0)).abs() < 1e-12);
+        let failures: u32 = ranking.histogram.iter().skip(6).sum();
+        assert_eq!(ranking.failures_over_six, failures);
+        assert_eq!(starter_ranking(ranking.starter), Some(ranking));
+    }
+    assert!(rankings
+        .windows(2)
+        .all(|pair| pair[0].expected_guesses <= pair[1].expected_guesses));
+}
+
+#[test]
 #[ignore = "full 30M-pair benchmark; run explicitly with --ignored --release"]
 fn official_first_guess_benchmark() {
     let answers = official_answers().to_vec();
@@ -322,4 +509,90 @@ fn official_first_guess_benchmark() {
             score.guess, score.entropy_bits, score.worst_case, score.expected_remaining
         );
     }
+}
+
+/// Play every official answer with the ranked solver and count guesses per game.
+fn play_all(candidates: &[String], guesses: &[String], mode: RankingMode) -> [u64; 10] {
+    let mut hist = [0u64; 10];
+    if candidates.len() == 1 {
+        hist[1] = 1;
+        return hist;
+    }
+    let ranked = rank_guesses_with(candidates, guesses, 1, mode);
+    let guess = &ranked[0].guess;
+    let mut buckets: HashMap<Pattern, Vec<String>> = HashMap::new();
+    for answer in candidates {
+        buckets
+            .entry(score(guess, answer).unwrap())
+            .or_default()
+            .push(answer.clone());
+    }
+    let all_green = score(guess, guess).unwrap();
+    for (pattern, bucket) in buckets {
+        if pattern == all_green {
+            hist[1] += 1;
+        } else if bucket.len() == 1 {
+            hist[2] += 1;
+        } else {
+            let sub = play_all(&bucket, guesses, mode);
+            for k in 1..9 {
+                if sub[k] > 0 {
+                    hist[k + 1] += sub[k];
+                }
+            }
+        }
+    }
+    hist
+}
+
+#[test]
+#[ignore = "full playthrough over 2,015 answers; run explicitly with --ignored --release"]
+fn official_solver_playthrough_matches_greedy_entropy_target() {
+    let answers = official_answers().to_vec();
+    let hist = play_all(&answers, official_guesses(), RankingMode::Greedy);
+    let total: u64 = hist.iter().sum();
+    let sum: u64 = hist
+        .iter()
+        .enumerate()
+        .map(|(k, &count)| k as u64 * count)
+        .sum();
+    let max = hist.iter().rposition(|&count| count > 0).unwrap();
+    println!(
+        "hist={:?} total={total} sum={sum} avg={:.4} max={max}",
+        &hist[1..8],
+        sum as f64 / total as f64
+    );
+
+    assert_eq!(total as usize, answers.len());
+    assert_eq!(
+        sum, 6811,
+        "candidate-answer tie-break should match the tuned target"
+    );
+    assert!(max <= 6, "every answer should finish within six guesses");
+}
+
+#[test]
+#[ignore = "full lookahead playthrough over 2,015 answers; run explicitly with --ignored --release"]
+fn official_solver_playthrough_lookahead_matches_target() {
+    let answers = official_answers().to_vec();
+    let hist = play_all(&answers, official_guesses(), RankingMode::Lookahead);
+    let total: u64 = hist.iter().sum();
+    let sum: u64 = hist
+        .iter()
+        .enumerate()
+        .map(|(k, &count)| k as u64 * count)
+        .sum();
+    let max = hist.iter().rposition(|&count| count > 0).unwrap();
+    println!(
+        "hist={:?} total={total} sum={sum} avg={:.4} max={max}",
+        &hist[1..8],
+        sum as f64 / total as f64
+    );
+
+    assert_eq!(total as usize, answers.len());
+    assert!(
+        sum <= 6811,
+        "lookahead should not be worse than greedy ({sum})"
+    );
+    assert!(max <= 6, "every answer should finish within six guesses");
 }
