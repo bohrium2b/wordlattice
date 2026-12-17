@@ -94,6 +94,8 @@ struct RankState {
     total_guesses: usize,
     total_pairs: u128,
     lookahead_scores: Option<Vec<GuessScore>>,
+    cached_scores: Vec<GuessScore>,
+    cached_note: Option<String>,
 }
 
 impl RankState {
@@ -104,6 +106,8 @@ impl RankState {
             total_guesses: 0,
             total_pairs: 0,
             lookahead_scores: None,
+            cached_scores: Vec::new(),
+            cached_note: None,
         }
     }
 }
@@ -443,10 +447,31 @@ impl WordApp {
             self.rank = RankState::idle();
             return;
         }
+        let (cached_scores, cached_complete, cached_note) = self.cached_next_guess_scores();
+        if cached_complete {
+            self.rank = RankState {
+                job: None,
+                blocked: None,
+                total_guesses: 0,
+                total_pairs: 0,
+                lookahead_scores: None,
+                cached_scores,
+                cached_note,
+            };
+            return;
+        }
         let guesses = self.ranking_guess_pool();
         let pairs = guesses.len() as u128 * self.candidates.len() as u128;
         if pairs == 0 {
-            self.rank = RankState::idle();
+            self.rank = RankState {
+                job: None,
+                blocked: None,
+                total_guesses: 0,
+                total_pairs: 0,
+                lookahead_scores: None,
+                cached_scores,
+                cached_note,
+            };
             return;
         }
         if pairs > MAX_RANK_PAIRS {
@@ -463,6 +488,8 @@ impl WordApp {
                 total_guesses: guesses.len(),
                 total_pairs: pairs,
                 lookahead_scores: None,
+                cached_scores,
+                cached_note,
             };
             return;
         }
@@ -476,6 +503,8 @@ impl WordApp {
             total_guesses: guesses.len(),
             total_pairs: pairs,
             lookahead_scores: None,
+            cached_scores,
+            cached_note,
         };
     }
 
@@ -519,20 +548,54 @@ impl WordApp {
         score_played_guess(starter.as_str(), &before, &last.guess, last.pattern)
     }
 
-    fn cached_book_rows(&self) -> Option<(String, Vec<(&'static str, GuessScore)>)> {
+    fn cached_next_guess_scores(&self) -> (Vec<GuessScore>, bool, Option<String>) {
         if self.data.len != 5 || !self.data.clues.is_empty() {
-            return None;
+            return (Vec::new(), false, None);
         }
-        let universe = match self.data.dictionary {
-            DictionaryChoice::Answers => BookUniverse::Answers,
-            DictionaryChoice::Guesses => BookUniverse::Accepted,
-            DictionaryChoice::Custom => return None,
-        };
         let feedbacks = self.data.guesses_for_constraints();
-        let first = feedbacks.first()?;
+        let (universe, uses_answer_tree) = match self.data.dictionary {
+            DictionaryChoice::Answers => (BookUniverse::Answers, true),
+            DictionaryChoice::Guesses => (BookUniverse::Accepted, false),
+            DictionaryChoice::Custom => return (Vec::new(), false, None),
+        };
+        if feedbacks.is_empty() {
+            let pool = self.ranking_guess_pool();
+            let in_pool = |word: &str| pool.iter().any(|candidate| candidate == word);
+            let mut scores = Vec::new();
+            for ranking in starter_rankings() {
+                if scores.len() >= 5 {
+                    break;
+                }
+                let Some(starter) = cached_guess(universe, ranking.starter, &[]) else {
+                    continue;
+                };
+                if !in_pool(starter) {
+                    continue;
+                }
+                let Some(mut score) = score_guess(starter, &self.candidates) else {
+                    continue;
+                };
+                if uses_answer_tree {
+                    score.expected_guesses = ranking.expected_guesses;
+                }
+                scores.push(score);
+            }
+            if scores.is_empty() {
+                return (scores, false, None);
+            }
+            let complete = scores.len() >= 5;
+            let note = if uses_answer_tree {
+                "Cached starter ranking from full depth-2 decision trees over official answers."
+                    .to_owned()
+            } else {
+                "Cached starter order; estimates use all accepted guesses as answers.".to_owned()
+            };
+            return (scores, complete, Some(note));
+        }
+        let first = feedbacks.first().expect("feedback list is not empty");
         let starter = first.guess.clone();
         if !starters(universe).contains(&starter.as_str()) {
-            return None;
+            return (Vec::new(), false, None);
         }
         let history: Vec<(&str, Pattern)> = feedbacks
             .iter()
@@ -540,13 +603,46 @@ impl WordApp {
             .collect();
         let recommendations = cached_recommendations(universe, starter.as_str(), &history, 2);
         if recommendations.is_empty() {
-            return None;
+            return (Vec::new(), false, None);
         }
-        let rows: Vec<(&'static str, GuessScore)> = recommendations
+        let scores: Vec<GuessScore> = recommendations
             .into_iter()
-            .filter_map(|guess| score_guess(guess, &self.candidates).map(|score| (guess, score)))
+            .filter_map(|guess| score_guess(guess, &self.candidates))
             .collect();
-        (!rows.is_empty()).then_some((starter, rows))
+        if scores.is_empty() {
+            return (Vec::new(), false, None);
+        }
+        let note = format!(
+            "Top cached replies for starter {}; live ranking fills the remaining slots.",
+            starter.to_ascii_uppercase()
+        );
+        (scores, false, Some(note))
+    }
+
+    fn find_ranked_score(&self, guess: &str) -> Option<GuessScore> {
+        if let Some(score) = self
+            .rank
+            .cached_scores
+            .iter()
+            .find(|score| score.guess == guess)
+        {
+            return Some(score.clone());
+        }
+        if let Some(score) = self
+            .rank
+            .lookahead_scores
+            .as_ref()
+            .and_then(|scores| scores.iter().find(|score| score.guess == guess))
+        {
+            return Some(score.clone());
+        }
+        self.rank
+            .job
+            .as_ref()?
+            .results()
+            .iter()
+            .find(|score| score.guess == guess)
+            .cloned()
     }
 
     fn handle_dropped_files(&mut self, ctx: &Context) {
@@ -1791,134 +1887,9 @@ impl WordApp {
             });
         });
 
-        let mut cached_fill: Option<String> = None;
-        let no_feedback = self.data.guesses_for_constraints().is_empty();
-        if self.data.len == 5
-            && self.data.clues.is_empty()
-            && no_feedback
-            && self.data.dictionary == DictionaryChoice::Answers
-        {
-            let rankings: Vec<(&'static str, f64)> = starter_rankings()
-                .iter()
-                .take(3)
-                .map(|ranking| (ranking.starter, ranking.expected_guesses))
-                .collect();
-            Frame::new()
-                .fill(p.accent_soft)
-                .stroke(Stroke::new(1.0_f32, p.accent))
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Cached starter ranking")
-                                .font(semibold(12.5))
-                                .color(p.text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("depth-2 tree search")
-                                    .font(regular(10.5))
-                                    .color(p.faint),
-                            );
-                        });
-                    });
-                    ui.label(
-                        RichText::new("Best average guesses over all official answers.")
-                            .font(regular(11.0))
-                            .color(p.muted),
-                    );
-                    for (rank, (starter, expected)) in rankings.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(format!("{}", rank + 1))
-                                    .font(mono(11.5))
-                                    .color(p.accent),
-                            );
-                            mini_tiles(ui, p, starter, 21.0, 3.0, 0, true);
-                            ui.label(
-                                RichText::new(format!("{expected:.2}"))
-                                    .font(mono(11.0))
-                                    .color(p.text),
-                            );
-                            expected_guesses_bar(ui, p, *expected, 6.0, 64.0, 5.0);
-                            if icon_button_sized(
-                                ui,
-                                p,
-                                Icon::ArrowDownToLine,
-                                "Fill into guess feedback",
-                                24.0,
-                            )
-                            .clicked()
-                            {
-                                cached_fill = Some((*starter).to_owned());
-                            }
-                        });
-                    }
-                });
-            ui.add_space(8.0);
-        } else if let Some((starter, rows)) = self.cached_book_rows() {
-            Frame::new()
-                .fill(p.accent_soft)
-                .stroke(Stroke::new(1.0_f32, p.accent))
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Cached opening tree")
-                                .font(semibold(12.5))
-                                .color(p.text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("starter {}", starter.to_ascii_uppercase()))
-                                    .font(mono(11.0))
-                                    .color(p.muted),
-                            );
-                        });
-                    });
-                    ui.label(
-                        RichText::new("Ranked by the compile-time tree. Cached #1 and #2 replies.")
-                            .font(regular(11.0))
-                            .color(p.muted),
-                    );
-                    for (rank, (guess, score)) in rows.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(format!("{}", rank + 1))
-                                    .font(mono(11.5))
-                                    .color(p.accent),
-                            );
-                            mini_tiles(ui, p, guess, 21.0, 3.0, 0, true);
-                            ui.label(
-                                RichText::new(format!("{:.2}", score.expected_guesses))
-                                    .font(mono(11.0))
-                                    .color(p.text),
-                            );
-                            expected_guesses_bar(ui, p, score.expected_guesses, 6.0, 64.0, 5.0);
-                            if icon_button_sized(
-                                ui,
-                                p,
-                                Icon::ArrowDownToLine,
-                                "Fill into guess feedback",
-                                24.0,
-                            )
-                            .clicked()
-                            {
-                                cached_fill = Some((*guess).to_owned());
-                            }
-                        });
-                    }
-                });
-            ui.add_space(8.0);
-        }
-        if let Some(guess) = cached_fill {
-            let ctx = ui.ctx().clone();
-            self.fill_guess_feedback(&ctx, &guess);
-            return;
+        if let Some(note) = self.rank.cached_note.as_deref() {
+            ui.label(RichText::new(note).font(regular(11.0)).color(p.muted));
+            ui.add_space(2.0);
         }
 
         if let Some(message) = self.rank.blocked.clone() {
@@ -1966,39 +1937,55 @@ impl WordApp {
                         .color(p.faint),
                     );
                 });
-            return;
+            if self.rank.cached_scores.is_empty() {
+                return;
+            }
         }
 
-        let Some(job) = self.rank.job.as_ref() else {
-            return;
-        };
-        let scores: Vec<GuessScore> = self
-            .rank
-            .lookahead_scores
-            .clone()
-            .unwrap_or_else(|| job.results().iter().take(5).cloned().collect());
-        let processed = job.processed_guesses();
-        let total_guesses = job.total_guesses();
-        let done = job.is_done();
-        let fraction = if total_guesses == 0 {
-            1.0
+        let live_scores: Vec<GuessScore> = if let Some(job) = self.rank.job.as_ref() {
+            self.rank
+                .lookahead_scores
+                .clone()
+                .unwrap_or_else(|| job.results().iter().take(5).cloned().collect())
         } else {
-            processed as f32 / total_guesses as f32
+            Vec::new()
         };
-
-        if !done {
-            ui.label(
-                RichText::new(format!(
-                    "Ranking {} guesses against {} words… {}%",
-                    count(total_guesses),
-                    count(self.candidates.len()),
-                    (fraction * 100.0).round() as u32
-                ))
-                .font(regular(12.0))
-                .color(p.muted),
-            );
-            progress_bar(ui, p, fraction);
-            ui.add_space(2.0);
+        let mut scores = self.rank.cached_scores.clone();
+        for score in live_scores {
+            if scores.len() >= 5 {
+                break;
+            }
+            if !scores.iter().any(|existing| existing.guess == score.guess) {
+                scores.push(score);
+            }
+        }
+        scores.truncate(5);
+        if scores.is_empty() {
+            return;
+        }
+        if let Some(job) = self.rank.job.as_ref() {
+            let processed = job.processed_guesses();
+            let total_guesses = job.total_guesses();
+            let done = job.is_done();
+            let fraction = if total_guesses == 0 {
+                1.0
+            } else {
+                processed as f32 / total_guesses as f32
+            };
+            if !done {
+                ui.label(
+                    RichText::new(format!(
+                        "Ranking {} guesses against {} words… {}%",
+                        count(total_guesses),
+                        count(self.candidates.len()),
+                        (fraction * 100.0).round() as u32
+                    ))
+                    .font(regular(12.0))
+                    .color(p.muted),
+                );
+                progress_bar(ui, p, fraction);
+                ui.add_space(2.0);
+            }
         }
 
         let mut expanded = self.expanded_guess.clone();
@@ -2153,13 +2140,14 @@ impl WordApp {
 
         if !scores.is_empty() {
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(
-                    "Click a guess to see feedback groups and expected guesses. Hover the info icon for details.",
-                )
-                .font(regular(11.5))
-                .color(p.muted),
-            );
+            let footer = if self.rank.job.is_none() && !self.rank.cached_scores.is_empty() {
+                "All recommendations come from the pre-computed cache. Click a guess for feedback groups and expected guesses."
+            } else if !self.rank.cached_scores.is_empty() {
+                "Cached recommendations come first; live ranking fills the remaining slots. Click a guess for details."
+            } else {
+                "Click a guess to see feedback groups and expected guesses. Hover the info icon for details."
+            };
+            ui.label(RichText::new(footer).font(regular(11.5)).color(p.muted));
         }
     }
 }
@@ -2177,13 +2165,7 @@ impl WordApp {
             self.info_open = None;
             return;
         };
-        let score = self.rank.job.as_ref().and_then(|job| {
-            job.results()
-                .iter()
-                .find(|score| score.guess == guess)
-                .cloned()
-        });
-        let Some(score) = score else {
+        let Some(score) = self.find_ranked_score(&guess) else {
             self.info_open = None;
             return;
         };
