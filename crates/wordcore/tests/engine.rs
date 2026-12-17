@@ -2,13 +2,16 @@ use std::collections::HashMap;
 
 use wordcore::{
     book::{
-        cached_guess, cached_recommendations, starter_ranking, starter_rankings, starters,
-        BookUniverse,
+        cached_guess, cached_recommendations, score_played_guess, starter_ranking,
+        starter_rankings, starters, BookUniverse,
     },
     clues::{parse_masks, LetterClue, Presence},
     constraints::{Constraints, GuessFeedback},
     dictionary::{official_answers, official_guesses, parse_words},
-    solver::{filter_words, rank_guesses, rank_guesses_with, score_guess, RankingJob, RankingMode},
+    solver::{
+        expected_guesses_after_group, filter_words, order_scores_by_lookahead, rank_guesses,
+        rank_guesses_with, score_guess, RankingJob, RankingMode,
+    },
     wordle::{score, Cell, Pattern},
 };
 
@@ -333,6 +336,23 @@ fn ranking_job_handles_empty_inputs() {
 }
 
 #[test]
+fn lookahead_ordering_matches_full_lookahead_ranking() {
+    let answers = strings(&["crane", "slate", "stare", "trace", "crate", "salet"]);
+    let guesses = official_guesses();
+    let greedy = RankingJob::new(&answers, guesses, 25).finish();
+    let ordered = order_scores_by_lookahead(&answers, greedy.clone());
+    let full = rank_guesses_with(&answers, guesses, 5, RankingMode::Lookahead);
+    assert_eq!(
+        ordered
+            .iter()
+            .take(5)
+            .map(|score| &score.guess)
+            .collect::<Vec<_>>(),
+        full.iter().map(|score| &score.guess).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn lookahead_ranking_matches_greedy_with_default_and_respects_limit() {
     let answers = official_answers()[..60].to_vec();
     let guesses = official_guesses()[..160].to_vec();
@@ -359,7 +379,10 @@ fn opening_book_lists_expected_starters_and_rejects_wrong_paths() {
     );
     assert_eq!(
         starters(BookUniverse::Accepted),
-        vec!["adieu", "salet", "soare"]
+        vec![
+            "adieu", "audio", "crane", "crate", "raise", "salet", "slate", "stare", "trace",
+            "train", "trope"
+        ]
     );
 
     for universe in [BookUniverse::Answers, BookUniverse::Accepted] {
@@ -457,6 +480,106 @@ fn accepted_book_entry_matches_lookahead_ranking() {
     assert!(
         cached_recommendations(BookUniverse::Accepted, "salet", &[("wrong", first)], 2).is_empty()
     );
+}
+
+#[test]
+fn expected_guesses_cover_green_wrong_and_split_patterns() {
+    let solved = score_guess("crane", &strings(&["crane"])).unwrap();
+    assert_eq!(solved.expected_guesses, 1.0);
+    assert_eq!(
+        expected_guesses_after_group(
+            score_guess("crane", &strings(&["crane"])).unwrap().buckets[0].0,
+            1
+        ),
+        0.0
+    );
+
+    let wrong = score_guess("audio", &strings(&["crane"])).unwrap();
+    assert!((wrong.expected_guesses - 2.0).abs() < 1e-12);
+    assert_eq!(wrong.buckets.len(), 1);
+    assert!((expected_guesses_after_group(wrong.buckets[0].0, 1) - 1.0).abs() < 1e-12);
+
+    let split = score_guess("crane", &strings(&["crane", "slate"])).unwrap();
+    assert!(split.expected_guesses > 1.0 && split.expected_guesses < 2.0);
+}
+
+#[test]
+fn accepted_cache_has_two_replies_for_every_starter() {
+    let guesses = official_guesses();
+    for starter in starters(BookUniverse::Accepted) {
+        assert_eq!(
+            cached_guess(BookUniverse::Accepted, starter, &[]),
+            Some(starter)
+        );
+        let buckets = score_guess(starter, guesses).unwrap().buckets;
+        let pattern = buckets
+            .iter()
+            .filter(|(pattern, _)| pattern.to_string() != "GGGGG")
+            .max_by_key(|(_, count)| *count)
+            .map(|(pattern, _)| *pattern)
+            .expect("starter has a feedback bucket");
+        let history = [(starter, pattern)];
+        let recommendations = cached_recommendations(BookUniverse::Accepted, starter, &history, 2);
+        assert_eq!(
+            recommendations.len(),
+            2,
+            "{starter} should have two cached replies"
+        );
+        assert_ne!(recommendations[0], recommendations[1]);
+        assert_eq!(
+            cached_guess(BookUniverse::Accepted, starter, &history),
+            Some(recommendations[0])
+        );
+    }
+}
+
+#[test]
+fn wordlebot_luck_rewards_green_and_penalizes_the_largest_group() {
+    let answers = official_answers();
+    let played = score_guess("crane", answers).unwrap();
+    let largest_pattern = played
+        .buckets
+        .iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(pattern, _)| *pattern)
+        .unwrap();
+    let unlucky = score_played_guess("crane", &[], "crane", largest_pattern).unwrap();
+    let lucky =
+        score_played_guess("crane", &[], "crane", score("crane", "crane").unwrap()).unwrap();
+
+    assert!(unlucky.luck < 50, "{unlucky:?}");
+    assert!(lucky.luck > 50, "{lucky:?}");
+    assert!(lucky.luck > unlucky.luck);
+    assert_eq!(unlucky.candidates_before, answers.len());
+    assert_eq!(lucky.candidates_after, 1);
+}
+
+#[test]
+fn wordlebot_skill_prefers_cached_recommendation_over_a_weak_guess() {
+    let answer = "slate";
+    let starter_pattern = score("crane", answer).unwrap();
+    let history = [("crane", starter_pattern)];
+    let best = cached_guess(BookUniverse::Answers, "crane", &history).unwrap();
+    let best_pattern = score(best, answer).unwrap();
+    let best_score = score_played_guess("crane", &history, best, best_pattern).unwrap();
+    assert_eq!(best_score.skill, 99);
+    assert!(best_score.luck <= 99);
+
+    let candidates: Vec<String> = official_answers()
+        .iter()
+        .filter(|candidate| score("crane", candidate).unwrap() == starter_pattern)
+        .cloned()
+        .collect();
+    let weak_guess = "jazzy";
+    let weak_buckets = score_guess(weak_guess, &candidates).unwrap();
+    let weak_pattern = weak_buckets
+        .buckets
+        .iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(pattern, _)| *pattern)
+        .unwrap();
+    let weak_score = score_played_guess("crane", &history, weak_guess, weak_pattern).unwrap();
+    assert!(weak_score.skill < best_score.skill, "{weak_score:?}");
 }
 
 #[test]

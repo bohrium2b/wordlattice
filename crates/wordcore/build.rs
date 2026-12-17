@@ -17,7 +17,7 @@
 #[path = "src/ranking.rs"]
 mod ranking;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ const TREE_STARTERS: &[&str] = &[
     "salet", "trace", "crane", "crate", "slate", "stare", "adieu", "raise", "trope", "audio",
     "train",
 ];
-const ACCEPTED_STARTERS: &[&str] = &["salet", "soare", "adieu"];
+const ACCEPTED_STARTERS: &[&str] = TREE_STARTERS;
 
 /// Number of guess layers searched from each decision point.
 /// Depth 2 means the recommended guess plus one optimized follow-up guess.
@@ -52,73 +52,6 @@ fn read_words(path: &PathBuf, length: usize) -> Vec<String> {
     set.into_iter().collect()
 }
 
-struct ScoredGuess<'a> {
-    guess: &'a str,
-    metrics: ranking::GreedyMetrics,
-    is_candidate: bool,
-}
-
-/// Return the best one or two next guesses, in ranked order, using one-step
-/// lookahead. Used by the accepted-guess first-level maps.
-fn select_ranked_guesses(candidates: &[String], guesses: &[String], limit: usize) -> Vec<String> {
-    if candidates.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    if candidates.len() == 1 {
-        return vec![guesses
-            .iter()
-            .find(|guess| guess.as_str() == candidates[0].as_str())
-            .cloned()
-            .unwrap_or_else(|| candidates[0].clone())];
-    }
-    let candidate_set: HashSet<&str> = candidates.iter().map(String::as_str).collect();
-    let entropy_terms = ranking::entropy_table(candidates.len());
-    let mut scored: Vec<ScoredGuess> = guesses
-        .iter()
-        .map(|guess| ScoredGuess {
-            guess: guess.as_str(),
-            metrics: ranking::greedy_metrics_with_table(guess, candidates, &entropy_terms),
-            is_candidate: candidate_set.contains(guess.as_str()),
-        })
-        .collect();
-    let compare = |left: &ScoredGuess, right: &ScoredGuess| {
-        ranking::compare_metrics(
-            left.guess,
-            &left.metrics,
-            left.is_candidate,
-            right.guess,
-            &right.metrics,
-            right.is_candidate,
-        )
-    };
-    let window = scored.len().min(ranking::LOOKAHEAD_WINDOW.max(limit));
-    if scored.len() > window {
-        scored.select_nth_unstable_by(window, compare);
-        scored.truncate(window);
-    }
-    scored.sort_by(compare);
-
-    let mut ranked: Vec<(f64, usize, String)> = scored
-        .iter()
-        .take(window)
-        .enumerate()
-        .map(|(order, entry)| {
-            (
-                ranking::lookahead_cost(entry.guess, candidates),
-                order,
-                entry.guess.to_owned(),
-            )
-        })
-        .collect();
-    ranked.sort_by(|left, right| {
-        left.0
-            .total_cmp(&right.0)
-            .then_with(|| left.1.cmp(&right.1))
-    });
-    ranked.truncate(limit);
-    ranked.into_iter().map(|(_, _, guess)| guess).collect()
-}
-
 fn encode_path(path: &[u8]) -> String {
     let mut out = String::with_capacity(path.len() * 2);
     for code in path {
@@ -134,19 +67,6 @@ struct Row {
     path: String,
     rank: u8,
     guess: String,
-}
-
-fn partition(candidates: &[String], guess: &str) -> Vec<(u32, Vec<String>)> {
-    let mut buckets: Vec<(u32, Vec<String>)> = Vec::new();
-    for answer in candidates {
-        let code = ranking::score_code(guess.as_bytes(), answer.as_bytes());
-        if let Some((_, bucket)) = buckets.iter_mut().find(|(existing, _)| *existing == code) {
-            bucket.push(answer.clone());
-        } else {
-            buckets.push((code, vec![answer.clone()]));
-        }
-    }
-    buckets
 }
 
 type Hist = Vec<u64>;
@@ -644,10 +564,15 @@ fn main() {
     });
 
     // One-step feedback maps for all accepted guesses as future answers.
-    let green_code = 3u32.pow(5) - 1;
+    let accepted_data = AnswerData::new(&guesses, &guesses);
+    let all_accepted: Vec<u32> = (0..guesses.len() as u32).collect();
     let mut accepted_roots = Vec::new();
-    let mut jobs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut jobs: Vec<(&'static str, u8, Vec<u32>)> = Vec::new();
     for &starter in ACCEPTED_STARTERS {
+        let starter_index = accepted_data
+            .guesses
+            .binary_search_by(|guess| guess.as_str().cmp(starter))
+            .unwrap_or_else(|_| panic!("accepted starter {starter} must be in accepted guesses"));
         accepted_roots.push(Row {
             universe: "accepted",
             starter,
@@ -655,20 +580,20 @@ fn main() {
             rank: 1,
             guess: starter.to_owned(),
         });
-        for (code, bucket) in partition(&guesses, starter) {
-            if code == green_code || bucket.is_empty() {
+        for (code, bucket) in partition_indices(&accepted_data, &all_accepted, starter_index) {
+            if code == GREEN_CODE || bucket.is_empty() {
                 continue;
             }
             if bucket.len() == 1 {
                 accepted_roots.push(Row {
                     universe: "accepted",
                     starter,
-                    path: encode_path(&[code as u8]),
+                    path: encode_path(&[code]),
                     rank: 1,
-                    guess: bucket[0].clone(),
+                    guess: accepted_data.answers[bucket[0] as usize].clone(),
                 });
             } else {
-                jobs.push((format!("{}:{code:02x}", starter), bucket));
+                jobs.push((starter, code, bucket));
             }
         }
     }
@@ -683,30 +608,47 @@ fn main() {
             let jobs = &jobs;
             let next_job = &next_job;
             let job_results = &job_results;
-            let guesses = &guesses;
+            let accepted_data = &accepted_data;
             scope.spawn(move || {
                 let mut local = Vec::new();
                 loop {
                     let index = next_job.fetch_add(1, Ordering::Relaxed);
-                    let Some((key, bucket)) = jobs.get(index) else {
+                    let Some((starter, code, bucket)) = jobs.get(index) else {
                         break;
                     };
-                    let (starter, path) = key.split_once(':').expect("accepted job key");
-                    let starter = ACCEPTED_STARTERS
+                    let candidate_words: Vec<String> = bucket
                         .iter()
-                        .copied()
-                        .find(|name| *name == starter)
-                        .expect("accepted starter");
-                    for (rank_index, guess) in select_ranked_guesses(bucket, guesses, 2)
-                        .into_iter()
+                        .map(|&answer_index| accepted_data.answers[answer_index as usize].clone())
+                        .collect();
+                    let top = rank_greedy_indexed(accepted_data, bucket, SEARCH_WINDOW);
+                    let mut evaluated: Vec<(f64, usize, usize)> = top
+                        .iter()
                         .enumerate()
+                        .map(|(order, candidate)| {
+                            (
+                                ranking::lookahead_cost(
+                                    &accepted_data.guesses[candidate.guess_index],
+                                    &candidate_words,
+                                ),
+                                order,
+                                candidate.guess_index,
+                            )
+                        })
+                        .collect();
+                    evaluated.sort_by(|left, right| {
+                        left.0
+                            .total_cmp(&right.0)
+                            .then_with(|| left.1.cmp(&right.1))
+                    });
+                    for (rank_index, (_, _, guess_index)) in
+                        evaluated.into_iter().take(2).enumerate()
                     {
                         local.push(Row {
                             universe: "accepted",
                             starter,
-                            path: path.to_owned(),
+                            path: encode_path(&[*code]),
                             rank: (rank_index + 1) as u8,
-                            guess,
+                            guess: accepted_data.guesses[guess_index].clone(),
                         });
                     }
                 }

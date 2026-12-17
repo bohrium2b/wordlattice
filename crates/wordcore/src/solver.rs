@@ -24,10 +24,27 @@ pub enum RankingMode {
 pub struct GuessScore {
     pub guess: String,
     pub entropy_bits: f64,
+    /// Estimated total guesses from the current state if this guess is played.
+    pub expected_guesses: f64,
     pub expected_remaining: f64,
     pub worst_case: usize,
     /// Non-empty feedback groups, ordered by pattern code.
     pub buckets: Vec<(Pattern, usize)>,
+}
+
+fn pattern_is_solved(pattern: Pattern) -> bool {
+    pattern.code() == 3u32.pow(pattern.len() as u32) - 1
+}
+
+/// Estimated future guesses after feedback leaves `count` possible answers.
+///
+/// A solved green pattern needs zero more guesses. Other groups use the
+/// entropy-to-expected-guesses regression. Lower values are better.
+pub fn expected_guesses_after_group(pattern: Pattern, count: usize) -> f64 {
+    if count == 0 || pattern_is_solved(pattern) {
+        return 0.0;
+    }
+    crate::ranking::expected_after_entropy((count as f64).log2())
 }
 
 pub fn filter_words<'a>(words: &'a [String], constraints: &Constraints) -> Vec<&'a str> {
@@ -63,16 +80,30 @@ pub fn score_guess(guess: &str, answers: &[String]) -> Option<GuessScore> {
 fn score_validated(guess: &str, answers: &[String]) -> Option<GuessScore> {
     let len = answers.first()?.len();
     let summary = ranking::greedy_summary(guess, answers);
+    let buckets: Vec<(Pattern, usize)> = summary
+        .buckets
+        .into_iter()
+        .map(|(code, count)| (Pattern::from_code(code, len), count))
+        .collect();
+    let total = answers.len() as f64;
+    let future_guesses: f64 = buckets
+        .iter()
+        .map(|(pattern, count)| {
+            if pattern_is_solved(*pattern) {
+                0.0
+            } else {
+                (*count as f64 / total)
+                    * crate::ranking::expected_after_entropy((*count as f64).log2())
+            }
+        })
+        .sum();
     Some(GuessScore {
         guess: guess.to_owned(),
         entropy_bits: summary.entropy_bits,
+        expected_guesses: 1.0 + future_guesses,
         expected_remaining: summary.expected_remaining,
         worst_case: summary.worst_case,
-        buckets: summary
-            .buckets
-            .into_iter()
-            .map(|(code, count)| (Pattern::from_code(code, len), count))
-            .collect(),
+        buckets,
     })
 }
 
@@ -129,16 +160,37 @@ fn rank_guesses_lookahead(answers: &[String], guesses: &[String], limit: usize) 
     if prefetched.is_empty() {
         return prefetched;
     }
-    let mut scored: Vec<(f64, GuessScore)> = prefetched
+    let mut ordered = order_scores_by_lookahead(answers, prefetched);
+    ordered.truncate(limit);
+    ordered
+}
+
+/// Reorder greedy [`GuessScore`] results by one-step lookahead cost.
+///
+/// The UI uses this to refine its top greedy candidates after incremental
+/// ranking finishes.
+pub fn order_scores_by_lookahead(answers: &[String], scores: Vec<GuessScore>) -> Vec<GuessScore> {
+    if scores.is_empty() {
+        return Vec::new();
+    }
+    let valid_answers = valid_answers(answers);
+    if valid_answers.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f64, usize, GuessScore)> = scores
         .into_iter()
-        .map(|score| {
+        .enumerate()
+        .map(|(order, score)| {
             let cost = ranking::lookahead_cost(&score.guess, &valid_answers);
-            (cost, score)
+            (cost, order, score)
         })
         .collect();
-    scored.sort_by(|left, right| left.0.total_cmp(&right.0));
-    scored.truncate(limit);
-    scored.into_iter().map(|(_, score)| score).collect()
+    scored.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    scored.into_iter().map(|(_, _, score)| score).collect()
 }
 
 fn valid_answers(answers: &[String]) -> Vec<String> {

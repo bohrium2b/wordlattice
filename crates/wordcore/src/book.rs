@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use crate::wordle::Pattern;
+use crate::dictionary::{official_answers, official_guesses};
+use crate::solver::{rank_guesses, score_guess};
+use crate::wordle::{score, Pattern};
 
 const BOOK_DATA: &str = include_str!(concat!(env!("OUT_DIR"), "/opening_book.tsv"));
 const RANKINGS_DATA: &str = include_str!(concat!(env!("OUT_DIR"), "/starter_rankings.tsv"));
@@ -246,4 +248,138 @@ pub fn starter_ranking(starter: &str) -> Option<&'static StarterRanking> {
     RANKINGS
         .iter()
         .find(|ranking| ranking.starter == normalized.as_str())
+}
+
+fn pattern_is_solved(pattern: Pattern) -> bool {
+    pattern.code() == 3u32.pow(pattern.len() as u32) - 1
+}
+
+/// WordleBot-style scores for one played guess.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordleBotScore {
+    /// 0..99. How close the played guess is to the cached best guess instead of
+    /// a no-information guess. A guess that does not reduce the candidates gets 0.
+    pub skill: u8,
+    /// 0..99. 50 is the expected amount of information; above 50 is luckier.
+    pub luck: u8,
+    pub expected_guesses: f64,
+    pub best_expected_guesses: f64,
+    pub worst_expected_guesses: f64,
+    pub expected_entropy_bits: f64,
+    pub actual_entropy_bits: f64,
+    pub candidates_before: usize,
+    pub candidates_after: usize,
+    pub best_guess: String,
+}
+
+/// Score a played guess with uniform official answers and the cached answer tree.
+///
+/// `history_before` contains every guess played before `guess`, including the
+/// starter, with its feedback. Pass an empty slice when scoring the opening guess.
+pub fn score_played_guess(
+    starter: &str,
+    history_before: &[(&str, Pattern)],
+    guess: &str,
+    pattern: Pattern,
+) -> Option<WordleBotScore> {
+    if guess.len() != 5 || pattern.len() != 5 {
+        return None;
+    }
+    if history_before
+        .iter()
+        .any(|(history_guess, history_pattern)| {
+            history_guess.len() != 5 || history_pattern.len() != 5
+        })
+    {
+        return None;
+    }
+    let candidates: Vec<String> = official_answers()
+        .iter()
+        .filter(|answer| {
+            history_before
+                .iter()
+                .all(|(history_guess, history_pattern)| {
+                    score(history_guess, answer).ok() == Some(*history_pattern)
+                })
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let played = score_guess(guess, &candidates)?;
+    let remaining = played
+        .buckets
+        .iter()
+        .find(|(bucket_pattern, _)| *bucket_pattern == pattern)
+        .map(|(_, count)| *count)?;
+    if remaining == 0 {
+        return None;
+    }
+    let normalized = starter.to_ascii_lowercase();
+    let best_guess = cached_guess(BookUniverse::Answers, normalized.as_str(), history_before)
+        .map(str::to_owned)
+        .or_else(|| {
+            rank_guesses(&candidates, official_guesses(), 1)
+                .into_iter()
+                .next()
+                .map(|score| score.guess)
+        })?;
+    let best_score = score_guess(&best_guess, &candidates)?;
+    let best_expected_guesses = best_score.expected_guesses;
+    let candidates_before = candidates.len();
+    let worst_expected_guesses =
+        1.0 + crate::ranking::expected_after_entropy((candidates_before as f64).log2());
+    let zero_info = played.buckets.len() == 1 && !pattern_is_solved(played.buckets[0].0);
+    let skill = if zero_info {
+        0
+    } else {
+        let range = worst_expected_guesses - best_expected_guesses;
+        let raw = if range <= 1e-9 {
+            if played.expected_guesses <= best_expected_guesses + 1e-9 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (worst_expected_guesses - played.expected_guesses) / range
+        };
+        (raw.clamp(0.0, 1.0) * 99.0).round() as u8
+    };
+
+    let n_f = candidates_before as f64;
+    let info_for_count = |count: usize| (n_f / count as f64).log2();
+    let actual_entropy_bits = info_for_count(remaining);
+    let min_info = played
+        .buckets
+        .iter()
+        .map(|(_, count)| info_for_count(*count))
+        .fold(f64::INFINITY, f64::min);
+    let max_info = played
+        .buckets
+        .iter()
+        .map(|(_, count)| info_for_count(*count))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let expected_entropy_bits = played.entropy_bits;
+    let luck = if played.buckets.len() <= 1 || max_info - min_info <= 1e-12 {
+        50.0
+    } else if actual_entropy_bits >= expected_entropy_bits {
+        let span = (max_info - expected_entropy_bits).max(1e-12);
+        50.0 + 49.0 * ((actual_entropy_bits - expected_entropy_bits) / span).clamp(0.0, 1.0)
+    } else {
+        let span = (expected_entropy_bits - min_info).max(1e-12);
+        50.0 - 50.0 * ((expected_entropy_bits - actual_entropy_bits) / span).clamp(0.0, 1.0)
+    };
+    Some(WordleBotScore {
+        skill,
+        luck: luck.round().clamp(0.0, 99.0) as u8,
+        expected_guesses: played.expected_guesses,
+        best_expected_guesses,
+        worst_expected_guesses,
+        expected_entropy_bits,
+        actual_entropy_bits,
+        candidates_before,
+        candidates_after: remaining,
+        best_guess,
+    })
 }

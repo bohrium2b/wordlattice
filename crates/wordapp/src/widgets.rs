@@ -412,6 +412,39 @@ pub fn pattern_row(
     response
 }
 
+/// A compact bar for estimated expected guesses.
+pub fn expected_guesses_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    value: f64,
+    max: f64,
+    width: f32,
+    height: f32,
+) -> Response {
+    let fraction = if max > 0.0 {
+        (value / max).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let corner = CornerRadius::same((height * 0.5).round().clamp(1.0, 4.0) as u8);
+    painter.rect_filled(rect, corner, p.surface_strong);
+    if fraction > 0.0 {
+        let color = if fraction <= 0.62 {
+            p.green_fill
+        } else if fraction <= 0.78 {
+            p.yellow_fill
+        } else {
+            p.danger
+        };
+        let filled =
+            Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, rect.height()));
+        painter.rect_filled(filled, corner, color);
+    }
+    response.on_hover_text(format!("{value:.2} expected guesses (scale 0–{max:.0})"))
+}
+
 pub fn progress_bar(ui: &mut Ui, p: &Palette, fraction: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
     let painter = ui.painter_at(rect);
