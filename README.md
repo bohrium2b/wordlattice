@@ -99,6 +99,6 @@ The code is base64url-encoded JSON containing `version`, `len`, `clues`, `guesse
 ## Credits and licences
 
 - Workspace source is licensed under MIT (see `Cargo.toml`).
-- Inter and JetBrains Mono are bundled with their licence texts in `assets/fonts/`.
+- Fraunces, Inter and JetBrains Mono are bundled with their licence texts in `assets/fonts/`.
 - Icon geometry follows the Lucide icon set (ISC licence).
 - Word lists come from the official Wordle answer and accepted-guess sets in `assets/words/`.

@@ -17,6 +17,7 @@ pub enum Icon {
     ArrowDownToLine,
     Sun,
     Moon,
+    Help,
 }
 
 struct IconDef {
@@ -55,6 +56,10 @@ fn icon_def(icon: Icon) -> IconDef {
             circles: &[],
             paths: &["M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"],
         },
+        Icon::Help => IconDef {
+            circles: &[(12.0, 12.0, 10.0)],
+            paths: &["M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3", "M12 17h.01"],
+        },
     }
 }
 
@@ -70,16 +75,44 @@ pub fn icon_button_sized(
     tooltip: &str,
     size: f32,
 ) -> Response {
+    icon_button_tinted(
+        ui,
+        icon,
+        tooltip,
+        size,
+        IconColors {
+            idle: p.muted,
+            active: p.text,
+            hover_fill: p.surface_strong,
+            hover_border: p.border,
+        },
+    )
+}
+
+struct IconColors {
+    idle: Color32,
+    active: Color32,
+    hover_fill: Color32,
+    hover_border: Color32,
+}
+
+fn icon_button_tinted(
+    ui: &mut Ui,
+    icon: Icon,
+    tooltip: &str,
+    size: f32,
+    colors: IconColors,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter_at(rect);
     let corner = CornerRadius::same((size * 0.28).round().clamp(4.0, 12.0) as u8);
     if hovered {
-        painter.rect_filled(rect, corner, p.surface_strong);
+        painter.rect_filled(rect, corner, colors.hover_fill);
         painter.rect_stroke(
             rect,
             corner,
-            Stroke::new(1.0_f32, p.border),
+            Stroke::new(1.0_f32, colors.hover_border),
             StrokeKind::Inside,
         );
     }
@@ -89,13 +122,41 @@ pub fn icon_button_sized(
         &painter,
         icon,
         icon_rect,
-        if hovered { p.text } else { p.muted },
+        if hovered { colors.active } else { colors.idle },
     );
     if tooltip.is_empty() {
         response
     } else {
         response.on_hover_text(tooltip)
     }
+}
+
+/// An icon button drawn for the tinted lattice panel.
+pub fn panel_icon_button(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    tooltip: &str,
+    size: f32,
+    highlight: bool,
+) -> Response {
+    let idle = if highlight {
+        p.signal
+    } else {
+        p.on_panel_muted
+    };
+    icon_button_tinted(
+        ui,
+        icon,
+        tooltip,
+        size,
+        IconColors {
+            idle,
+            active: p.accent,
+            hover_fill: p.panel_row,
+            hover_border: p.accent,
+        },
+    )
 }
 
 pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {

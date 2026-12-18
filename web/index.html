@@ -7,18 +7,34 @@
       name="description"
       content="Word Lattice turns Wordle clues and guess feedback into a live shortlist of possible answers and ranked next guesses. Everything runs in your browser."
     />
-    <meta name="theme-color" content="#f4f0e8" />
+    <meta name="theme-color" content="#f4f4f9" />
     <title>Word Lattice — clue-first Wordle workbench</title>
     <style>
       :root {
         color-scheme: light dark;
-        --bg: #f4f0e8;
-        --surface: #fffdf9;
-        --border: #e3dace;
-        --text: #211f1c;
-        --muted: #6d655b;
-        --accent: #3157c4;
-        --accent-soft: #e8edfa;
+        --bg: #f4f4f9;
+        --surface: #ffffff;
+        --border: #dce3e4;
+        --text: #393d3f;
+        --muted: #5e6668;
+        --accent: #04724d;
+        --accent-soft: #d9efe9;
+        --panel: #b8dbd9;
+        --signal: #e0a72b;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #2b2f31;
+          --surface: #33383a;
+          --border: #4e5658;
+          --text: #f1f4f4;
+          --muted: #b9c4c4;
+          --accent: #5cc49a;
+          --accent-soft: #1f3a33;
+          --panel: #1e3b37;
+          --signal: #e3ac33;
+        }
       }
 
       * {
@@ -56,7 +72,7 @@
         justify-content: center;
         padding: 24px;
         background:
-          radial-gradient(circle at 50% 32%, rgba(49, 87, 196, 0.09), transparent 42%),
+          radial-gradient(circle at 50% 32%, rgba(4, 114, 77, 0.1), transparent 42%),
           var(--bg);
         transition: opacity 180ms ease;
       }
@@ -95,14 +111,13 @@
         padding: 6px;
         border-radius: 12px;
         background: var(--accent);
-        box-shadow: 0 8px 24px rgba(49, 87, 196, 0.22);
       }
 
       .mark span {
         width: 7px;
         height: 7px;
         border-radius: 2px;
-        background: rgba(255, 255, 255, 0.28);
+        background: rgba(255, 255, 255, 0.2);
       }
 
       .mark span.on {
@@ -110,13 +125,14 @@
       }
 
       .mark span.mid {
-        background: #e3a21d;
+        background: var(--signal);
       }
 
       .brand-name {
-        font-size: 22px;
-        font-weight: 650;
-        letter-spacing: -0.02em;
+        font-family: "Fraunces", Georgia, "Times New Roman", serif;
+        font-size: 25px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
       }
 
       .tagline {
@@ -132,7 +148,7 @@
         gap: 9px;
         padding: 8px 13px;
         border: 1px solid var(--border);
-        border-radius: 999px;
+        border-radius: 10px;
         background: var(--surface);
         color: var(--muted);
         font-size: 12.5px;
@@ -158,10 +174,10 @@
         display: none;
         max-width: 480px;
         padding: 18px 20px;
-        border: 1px solid rgba(178, 59, 44, 0.35);
+        border: 1px solid rgba(176, 78, 63, 0.35);
         border-radius: 14px;
-        background: #fae8e4;
-        color: #7d271d;
+        background: #fdf1ee;
+        color: #8f3f32;
         text-align: left;
         font-size: 13.5px;
         line-height: 1.55;

@@ -19,14 +19,17 @@ use wordcore::solver::{
 };
 use wordcore::wordle::{Cell, Pattern};
 
-use crate::icons::{icon_button, icon_button_sized, Icon};
+use crate::icons::{icon_button, icon_button_sized, panel_icon_button, Icon};
 use crate::state::{
     share_code_from_hash, DictionaryChoice, PuzzleData, ThemeMode, MAX_UI_WORD_LEN, MIN_WORD_LEN,
 };
-use crate::theme::{self, bold, medium, mono, regular, semibold, Palette};
+use crate::theme::{
+    self, display, display_semibold, medium, mono, mono_bold, regular, semibold, Palette,
+};
 use crate::widgets::{
     brand_mark, button, card, clue_cell, divider, expected_guesses_bar, feedback_tile, fixed_mask,
-    mini_tiles, pattern_row, progress_bar, ButtonKind,
+    lattice_panel, lattice_tiles, luck_bar, mini_tiles, page_grid_shape, panel_button,
+    panel_mini_tiles, panel_progress_bar, pattern_row, score_bar, ButtonKind,
 };
 
 const SAVE_KEY: &str = "wordlattice.puzzle.v1";
@@ -126,6 +129,8 @@ pub struct WordApp {
     new_guess: String,
     new_guess_error: Option<String>,
 
+    help_open: bool,
+
     paste_open: bool,
     paste_text: String,
     paste_error: Option<String>,
@@ -197,6 +202,7 @@ impl WordApp {
             tab,
             new_guess: String::new(),
             new_guess_error: None,
+            help_open: false,
             paste_open: false,
             paste_text: String::new(),
             paste_error: None,
@@ -261,6 +267,7 @@ impl WordApp {
         };
         self.new_guess.clear();
         self.new_guess_error = None;
+        self.help_open = false;
         self.paste_open = false;
         self.paste_error = None;
         self.share_open = false;
@@ -548,6 +555,32 @@ impl WordApp {
         score_played_guess(starter.as_str(), &before, &last.guess, last.pattern)
     }
 
+    /// Luck for each played guess row, scored against the current word list.
+    fn row_lucks(&self) -> Vec<Option<u8>> {
+        let len = self.data.len;
+        let source = self.answer_source();
+        let mut lucks = Vec::with_capacity(self.feedback_rows.len());
+        for index in 0..self.feedback_rows.len() {
+            let row = &self.feedback_rows[index];
+            let Some(feedback) = row.to_feedback() else {
+                lucks.push(None);
+                continue;
+            };
+            let history: Vec<GuessFeedback> = self.feedback_rows[..index]
+                .iter()
+                .filter_map(FeedbackRow::to_feedback)
+                .collect();
+            let constraints = Constraints::build(len, &[], &history);
+            let candidates: Vec<String> = source
+                .iter()
+                .filter(|word| constraints.matches(word))
+                .cloned()
+                .collect();
+            lucks.push(guess_luck(&row.guess, feedback.pattern, &candidates));
+        }
+        lucks
+    }
+
     fn cached_next_guess_scores(&self) -> (Vec<GuessScore>, bool, Option<String>) {
         if self.data.len != 5 || !self.data.clues.is_empty() {
             return (Vec::new(), false, None);
@@ -743,6 +776,7 @@ impl eframe::App for WordApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
+                let grid_index = ui.painter().add(egui::Shape::Noop);
                 ScrollArea::vertical()
                     .id_salt("page-scroll")
                     .auto_shrink([false, false])
@@ -790,14 +824,15 @@ impl eframe::App for WordApp {
                                     self.right_panel(ui, &p);
                                 }
                                 ui.add_space(24.0);
-                                self.footer(ui, &p);
-                                ui.add_space(22.0);
                             });
                         });
                     });
+                let rect = ui.max_rect();
+                ui.painter().set(grid_index, page_grid_shape(rect, &p));
             });
 
         self.show_info_popup(ctx, &p);
+        self.show_help_modal(ctx, &p);
         self.show_paste_modal(ctx, &p);
         self.show_share_modal(ctx, &p);
         self.show_custom_modal(ctx, &p);
@@ -824,7 +859,7 @@ impl WordApp {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new("Word Lattice")
-                            .font(semibold(23.0))
+                            .font(display(25.0))
                             .color(p.text),
                     );
                     ui.label(
@@ -844,7 +879,7 @@ impl WordApp {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new("Word Lattice")
-                            .font(semibold(23.0))
+                            .font(display(25.0))
                             .color(p.text),
                     );
                     ui.label(
@@ -870,6 +905,9 @@ impl WordApp {
         if icon_button_sized(ui, p, theme_icon, theme_tip, 34.0).clicked() {
             self.data.theme = self.data.theme.toggled();
         }
+        if icon_button_sized(ui, p, Icon::Help, "How to use Word Lattice", 34.0).clicked() {
+            self.help_open = true;
+        }
         if button(ui, p, ButtonKind::Secondary, "Share", true).clicked() {
             self.share_open = true;
             self.share_error = None;
@@ -883,32 +921,6 @@ impl WordApp {
             self.load_example(&ctx);
         }
     }
-
-    fn footer(&self, ui: &mut Ui, p: &Palette) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Runs entirely on this device.")
-                    .font(regular(12.0))
-                    .color(p.faint),
-            );
-            ui.label(RichText::new("·").font(regular(12.0)).color(p.faint));
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} words",
-                    self.dictionary_subtitle(),
-                    count(self.answer_source().len())
-                ))
-                .font(regular(12.0))
-                .color(p.faint),
-            );
-            ui.label(RichText::new("·").font(regular(12.0)).color(p.faint));
-            ui.label(
-                RichText::new("Click a feedback tile to cycle grey, yellow, green.")
-                    .font(regular(12.0))
-                    .color(p.faint),
-            );
-        });
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -921,7 +933,7 @@ impl WordApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("What you know")
-                        .font(semibold(20.0))
+                        .font(display_semibold(21.0))
                         .color(p.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1228,13 +1240,6 @@ impl WordApp {
     }
 
     fn guess_feedback_tab(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.label(
-            RichText::new("Enter a guess, then click its tiles to cycle grey → yellow → green. Right-click a tile to pick a colour.")
-                .font(regular(13.0))
-                .color(p.muted),
-        );
-        ui.add_space(6.0);
-
         let len = self.data.len;
         let mut submit = false;
         ui.horizontal(|ui| {
@@ -1308,9 +1313,15 @@ impl WordApp {
 
         let mut any_changed = false;
         let mut remove_index = None;
+        let lucks = self.row_lucks();
         let spacing = 4.0;
         let row_inner = (ui.available_width() - 20.0).max(120.0);
-        let fixed = 18.0 + 30.0 + spacing * 4.0;
+        let luck_reserve = if lucks.iter().any(|luck| luck.is_some()) {
+            40.0
+        } else {
+            0.0
+        };
+        let fixed = 18.0 + 30.0 + spacing * 4.0 + luck_reserve;
         let gaps = spacing * len.saturating_sub(1) as f32;
         let tile_size = ((row_inner - fixed - gaps) / len as f32)
             .clamp(16.0, 44.0)
@@ -1383,6 +1394,9 @@ impl WordApp {
                             if icon_button(ui, p, Icon::X, "Remove this guess").clicked() {
                                 remove_index = Some(index);
                             }
+                            if let Some(Some(luck)) = lucks.get(index) {
+                                luck_bar(ui, p, *luck, tile_size);
+                            }
                         });
                     });
                 });
@@ -1411,7 +1425,7 @@ impl WordApp {
     fn right_panel(&mut self, ui: &mut Ui, p: &Palette) {
         card(ui, p, |ui| {
             self.possibilities_header(ui, p);
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             if !self.constraints.issues().is_empty() {
                 self.issues_view(ui, p);
@@ -1427,16 +1441,26 @@ impl WordApp {
                 self.single_candidate_view(ui, p);
                 ui.add_space(14.0);
                 self.last_guess_score_view(ui, p);
-                self.ranked_guesses_view(ui, p);
                 return;
             }
 
-            self.candidate_list_view(ui, p);
-            ui.add_space(14.0);
-            divider(ui, p);
-            ui.add_space(12.0);
-            self.last_guess_score_view(ui, p);
+            // Ranked next guesses always lead the panel; the word list follows below.
             self.ranked_guesses_view(ui, p);
+            ui.add_space(14.0);
+            self.last_guess_score_view(ui, p);
+            ui.add_space(4.0);
+            divider(ui, p);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!(
+                    "All {} matching words",
+                    count(self.candidates.len())
+                ))
+                .font(semibold(13.0))
+                .color(p.text),
+            );
+            ui.add_space(4.0);
+            self.candidate_list_view(ui, p);
         });
     }
 
@@ -1446,7 +1470,7 @@ impl WordApp {
         if ui.available_width() < 300.0 {
             ui.label(
                 RichText::new("Possibilities")
-                    .font(semibold(20.0))
+                    .font(display_semibold(21.0))
                     .color(p.text),
             );
             ui.add_space(4.0);
@@ -1458,7 +1482,7 @@ impl WordApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Possibilities")
-                        .font(semibold(20.0))
+                        .font(display_semibold(21.0))
                         .color(p.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1486,9 +1510,9 @@ impl WordApp {
         ui.add_space(2.0);
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
+            ui.spacing_mut().item_spacing.x = 9.0;
             let count_text = count(self.candidates.len());
-            ui.label(RichText::new(count_text).font(bold(36.0)).color(
+            ui.label(RichText::new(count_text).font(mono_bold(36.0)).color(
                 if self.constraints.is_possible() && !self.candidates.is_empty() {
                     p.accent
                 } else {
@@ -1654,64 +1678,56 @@ impl WordApp {
 
     fn single_candidate_view(&mut self, ui: &mut Ui, p: &Palette) {
         let word = self.candidates[0].clone();
-        Frame::new()
-            .fill(p.green_soft)
-            .stroke(Stroke::new(1.0_f32, p.green_fill))
-            .corner_radius(15)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
+        let mut add_guess = false;
+        let mut copy = false;
+        let len = self.data.len.max(1) as f32;
+        lattice_panel(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                hero_rank_badge(ui, p, "1");
                 ui.label(
                     RichText::new("Only one word fits every clue")
-                        .font(medium(13.0))
-                        .color(p.green_text),
-                );
-                ui.add_space(4.0);
-                let fill_size = 30.0;
-                let cell = ((ui.available_width() - fill_size - 8.0 - 48.0)
-                    / self.data.len as f32)
-                    .clamp(28.0, 50.0);
-                let mut add_guess = false;
-                ui.horizontal(|ui| {
-                    let response = mini_tiles(
-                        ui,
-                        p,
-                        &word,
-                        cell,
-                        (cell * 0.11).clamp(5.0, 8.0),
-                        0,
-                        true,
-                    );
-                    if response.clicked() {
-                        ui.ctx().copy_text(word.to_ascii_uppercase());
-                        let ctx = ui.ctx().clone();
-                        self.notify(&ctx, format!("Copied {}", word.to_ascii_uppercase()));
-                    }
-                    response.on_hover_text("Click to copy the answer");
-                    if icon_button_sized(
-                        ui,
-                        p,
-                        Icon::ArrowDownToLine,
-                        "Add to guess feedback",
-                        fill_size,
-                    )
-                    .clicked()
-                    {
-                        add_guess = true;
-                    }
-                });
-                if add_guess {
-                    let ctx = ui.ctx().clone();
-                    self.fill_guess_feedback(&ctx, &word);
-                }
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "Click the tiles to copy the word, or use the arrow button to add it to guess feedback.",
-                    )
-                    .font(regular(12.0))
-                    .color(p.green_text),
+                        .font(semibold(12.0))
+                        .color(p.signal),
                 );
             });
+            ui.add_space(8.0);
+            let gap = if ui.available_width() < 300.0 {
+                4.0
+            } else {
+                6.0
+            };
+            let cell = ((ui.available_width() - (len - 1.0) * gap) / len)
+                .clamp(30.0, 52.0)
+                .floor();
+            let response = lattice_tiles(ui, p, &word, cell, gap, true);
+            if response.clicked() {
+                copy = true;
+            }
+            response.on_hover_text("Click to copy the answer");
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if panel_button(ui, p, "Use this answer", true)
+                    .on_hover_text("Add to guess feedback")
+                    .clicked()
+                {
+                    add_guess = true;
+                }
+                ui.label(
+                    RichText::new("Click the tiles to copy the word.")
+                        .font(regular(12.0))
+                        .color(p.on_panel_muted),
+                );
+            });
+        });
+        if add_guess {
+            let ctx = ui.ctx().clone();
+            self.fill_guess_feedback(&ctx, &word);
+        } else if copy {
+            ui.ctx().copy_text(word.to_ascii_uppercase());
+            let ctx = ui.ctx().clone();
+            self.notify(&ctx, format!("Copied {}", word.to_ascii_uppercase()));
+        }
     }
 
     fn candidate_list_view(&mut self, ui: &mut Ui, p: &Palette) {
@@ -1810,7 +1826,8 @@ impl WordApp {
         ScrollArea::vertical()
             .id_salt("candidate-scroll")
             .max_height(max_height)
-            .auto_shrink([false, true])
+            .min_scrolled_height(max_height)
+            .auto_shrink([false, false])
             .show_rows(ui, row_height, row_count, |ui, range| {
                 ui.spacing_mut().item_spacing = Vec2::new(column_gap, 0.0);
                 for row in range {
@@ -1870,6 +1887,7 @@ impl WordApp {
         else {
             return;
         };
+        let show_skill = last_guess != score.best_guess;
         Frame::new()
             .fill(p.surface_alt)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -1877,40 +1895,26 @@ impl WordApp {
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new("Last guess")
-                            .font(medium(12.0))
-                            .color(p.muted),
-                    );
-                    ui.label(
-                        RichText::new(last_guess.to_ascii_uppercase())
-                            .font(mono(12.5))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(format!("Skill {} · Luck {}", score.skill, score.luck))
-                            .font(semibold(12.5))
-                            .color(p.accent),
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if show_skill {
+                        score_bar(
+                            ui,
+                            p,
+                            "Skill",
+                            score.skill,
+                            p.accent,
+                            "How close this guess is to the best guess. Higher is better.",
+                        );
+                    }
+                    score_bar(
+                        ui,
+                        p,
+                        "Luck",
+                        score.luck,
+                        p.yellow_fill,
+                        "How much information this guess gave compared with the average. 50 is average.",
                     );
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "Expected {:.2} guesses. Cached best {} gives {:.2}.",
-                        score.expected_guesses,
-                        score.best_guess.to_ascii_uppercase(),
-                        score.best_expected_guesses
-                    ))
-                    .font(regular(11.5))
-                    .color(p.muted),
-                );
-                ui.label(
-                    RichText::new(
-                        "Skill compares with the cached best; luck compares feedback bits with expected bits (50 is average).",
-                    )
-                    .font(regular(11.0))
-                    .color(p.faint),
-                );
             });
         ui.add_space(10.0);
     }
@@ -1919,103 +1923,14 @@ impl WordApp {
         if self.candidates.len() <= 1 {
             return;
         }
-
         let pool_label = if self.data.remaining_only {
             "Remaining words"
         } else {
             "Any accepted guess"
         };
-        if ui.available_width() < 310.0 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Next guesses")
-                        .font(semibold(16.0))
-                        .color(p.text),
-                );
-                if button(ui, p, ButtonKind::Secondary, pool_label, true)
-                    .on_hover_text(
-                        "Switch the guess pool: every accepted guess, or only words still possible",
-                    )
-                    .clicked()
-                {
-                    self.toggle_remaining_only();
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Next guesses")
-                        .font(semibold(16.0))
-                        .color(p.text),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, p, ButtonKind::Secondary, pool_label, true)
-                        .on_hover_text(
-                            "Switch the guess pool: every accepted guess, or only words still possible",
-                        )
-                        .clicked()
-                    {
-                        self.toggle_remaining_only();
-                    }
-                });
-            });
-        }
 
-        if let Some(note) = self.rank.cached_note.as_deref() {
-            ui.label(RichText::new(note).font(regular(11.0)).color(p.muted));
-            ui.add_space(2.0);
-        }
-
-        if let Some(message) = self.rank.blocked.clone() {
-            Frame::new()
-                .fill(p.surface_alt)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(12)
-                .inner_margin(Margin::same(13))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Ranking is paused for this size")
-                            .font(medium(13.0))
-                            .color(p.text),
-                    );
-                    ui.label(RichText::new(message).font(regular(12.5)).color(p.muted));
-                    if !self.data.remaining_only {
-                        let alternative =
-                            self.candidates.len() as u128 * self.candidates.len() as u128;
-                        let every_guess_fits = self.universe.len() as u128
-                            * self.candidates.len() as u128
-                            <= MAX_RANK_PAIRS;
-                        if alternative <= MAX_RANK_PAIRS
-                            && !every_guess_fits
-                            && button(
-                                ui,
-                                p,
-                                ButtonKind::Secondary,
-                                "Rank remaining words only",
-                                true,
-                            )
-                            .clicked()
-                        {
-                            self.toggle_remaining_only();
-                        }
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "{} guesses × {} candidates = {} pairs; the limit per ranking is {}.",
-                            self.rank.total_guesses,
-                            self.candidates.len(),
-                            count_u128(self.rank.total_pairs),
-                            count_u128(MAX_RANK_PAIRS)
-                        ))
-                        .font(regular(11.5))
-                        .color(p.faint),
-                    );
-                });
-            if self.rank.cached_scores.is_empty() {
-                return;
-            }
-        }
-
+        let cached_note = self.rank.cached_note.clone();
+        let blocked = self.rank.blocked.clone();
         let live_scores: Vec<GuessScore> = if let Some(job) = self.rank.job.as_ref() {
             self.rank
                 .lookahead_scores
@@ -2034,234 +1949,319 @@ impl WordApp {
             }
         }
         scores.truncate(5);
-        if scores.is_empty() {
-            return;
-        }
-        if let Some(job) = self.rank.job.as_ref() {
-            let processed = job.processed_guesses();
-            let total_guesses = job.total_guesses();
-            let done = job.is_done();
-            let fraction = if total_guesses == 0 {
+        let progress = self.rank.job.as_ref().map(|job| {
+            let total = job.total_guesses();
+            let fraction = if total == 0 {
                 1.0
             } else {
-                processed as f32 / total_guesses as f32
+                job.processed_guesses() as f32 / total as f32
             };
-            if !done {
-                ui.label(
-                    RichText::new(format!(
-                        "Ranking {} guesses against {} words… {}%",
-                        count(total_guesses),
-                        count(self.candidates.len()),
-                        (fraction * 100.0).round() as u32
-                    ))
-                    .font(regular(12.0))
-                    .color(p.muted),
-                );
-                progress_bar(ui, p, fraction);
-                ui.add_space(2.0);
-            }
-        }
-
+            (total, fraction, job.is_done())
+        });
+        let has_cache = !self.rank.cached_scores.is_empty();
+        let cache_only = self.rank.job.is_none() && has_cache;
         let mut expanded = self.expanded_guess.clone();
         let mut newly_clicked: Option<String> = None;
         let mut fill_guess: Option<String> = None;
-        let len = self.data.len.max(1) as f32;
-        for (rank, score) in scores.iter().enumerate() {
-            let is_open = expanded.as_deref() == Some(score.guess.as_str());
-            let fill = if rank == 0 {
-                p.accent_soft
-            } else {
-                p.surface_alt
-            };
-            let stroke = if is_open { p.accent } else { p.border };
-            Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, stroke))
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    let narrow_row = ui.available_width() < 260.0;
-                    let icon_size = if narrow_row { 24.0 } else { 28.0 };
-                    let tile_gap = if narrow_row { 3.0 } else { 4.0 };
-                    let reserve = 16.0 + icon_size * 2.0 + 6.0 * 4.0;
-                    let cell = ((ui.available_width() - reserve - (len - 1.0) * tile_gap) / len)
-                        .clamp(10.0, 26.0)
-                        .floor();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            RichText::new(format!("{}", rank + 1))
-                                .font(mono(12.0))
-                                .color(if rank == 0 { p.accent } else { p.muted }),
-                        );
-                        let response = mini_tiles(ui, p, &score.guess, cell, tile_gap, 0, true);
-                        if response.clicked() {
-                            newly_clicked = Some(score.guess.clone());
-                        }
-                        response.on_hover_text("Click for the feedback breakdown");
-                        if icon_button_sized(
-                            ui,
-                            p,
-                            Icon::ArrowDownToLine,
-                            "Fill into guess feedback",
-                            icon_size,
+        let mut toggle_info: Option<(String, Rect)> = None;
+        let mut clear_info = false;
+        let mut anchor_update: Option<Rect> = None;
+        let mut toggle_pool = false;
+
+        lattice_panel(ui, p, |ui| {
+            if ui.available_width() < 300.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Next guesses")
+                            .font(display_semibold(20.0))
+                            .color(p.on_panel),
+                    );
+                    if panel_button(ui, p, pool_label, false)
+                        .on_hover_text(
+                            "Switch the guess pool: every accepted guess, or only words still possible",
                         )
                         .clicked()
+                    {
+                        toggle_pool = true;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Next guesses")
+                            .font(display_semibold(20.0))
+                            .color(p.on_panel),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if panel_button(ui, p, pool_label, false)
+                            .on_hover_text(
+                                "Switch the guess pool: every accepted guess, or only words still possible",
+                            )
+                            .clicked()
                         {
-                            fill_guess = Some(score.guess.clone());
+                            toggle_pool = true;
                         }
+                    });
+                });
+            }
+
+            if let Some(note) = cached_note.as_deref() {
+                ui.label(
+                    RichText::new(note)
+                        .font(regular(11.5))
+                        .color(p.on_panel_muted),
+                );
+            }
+            ui.add_space(8.0);
+
+            if let Some(message) = blocked.clone() {
+                Frame::new()
+                    .fill(p.panel_row)
+                    .stroke(Stroke::new(1.0_f32, p.panel_border))
+                    .corner_radius(12)
+                    .inner_margin(Margin::same(13))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Ranking is paused for this size")
+                                .font(display_semibold(14.0))
+                                .color(p.on_panel),
+                        );
+                        ui.label(
+                            RichText::new(message)
+                                .font(regular(12.5))
+                                .color(p.on_panel_muted),
+                        );
+                        if !self.data.remaining_only {
+                            let alternative =
+                                self.candidates.len() as u128 * self.candidates.len() as u128;
+                            let every_guess_fits = self.universe.len() as u128
+                                * self.candidates.len() as u128
+                                <= MAX_RANK_PAIRS;
+                            if alternative <= MAX_RANK_PAIRS
+                                && !every_guess_fits
+                                && panel_button(ui, p, "Rank remaining words only", true).clicked()
+                            {
+                                toggle_pool = true;
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} guesses × {} candidates = {} pairs; the limit per ranking is {}.",
+                                self.rank.total_guesses,
+                                self.candidates.len(),
+                                count_u128(self.rank.total_pairs),
+                                count_u128(MAX_RANK_PAIRS)
+                            ))
+                            .font(regular(11.5))
+                            .color(p.on_panel_faint),
+                        );
+                    });
+            }
+
+            if !scores.is_empty() {
+                if let Some((total_guesses, fraction, done)) = progress {
+                    if !done {
+                        ui.label(
+                            RichText::new(format!(
+                                "Ranking {} guesses against {} words… {}%",
+                                count(total_guesses),
+                                count(self.candidates.len()),
+                                (fraction * 100.0).round() as u32
+                            ))
+                            .font(regular(12.0))
+                            .color(p.on_panel_muted),
+                        );
+                        panel_progress_bar(ui, p, fraction);
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+
+            let len = self.data.len.max(1) as f32;
+            for (rank, score) in scores.iter().enumerate() {
+                let is_open = expanded.as_deref() == Some(score.guess.as_str());
+                let is_info = self.info_open.as_deref() == Some(score.guess.as_str());
+                if rank == 0 {
+                    ui.horizontal(|ui| {
+                        hero_rank_badge(ui, p, "1");
+                        ui.label(
+                            RichText::new("Best next guess")
+                                .font(semibold(12.0))
+                                .color(p.signal),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let is_open = self.info_open.as_deref() == Some(score.guess.as_str());
-                            let info = icon_button_sized(ui, p, Icon::Info, "", icon_size);
-                            let info = if is_open {
+                            let info = panel_icon_button(ui, p, Icon::Info, "", 30.0, true);
+                            let info = if is_info {
                                 info
                             } else {
                                 info.on_hover_ui(|ui| guess_info_ui(ui, p, score))
                             };
-                            if is_open {
-                                self.info_anchor = Some(info.rect);
+                            if is_info {
+                                anchor_update = Some(info.rect);
                             }
                             if info.clicked() {
-                                if is_open {
-                                    self.info_open = None;
-                                    self.info_anchor = None;
+                                if is_info {
+                                    clear_info = true;
                                 } else {
-                                    self.info_open = Some(score.guess.clone());
-                                    self.info_anchor = Some(info.rect);
+                                    toggle_info = Some((score.guess.clone(), info.rect));
                                 }
                             }
                         });
                     });
-
-                    if is_open {
-                        ui.add_space(5.0);
-                        let mut groups = score.buckets.clone();
-                        groups.sort_by(|left, right| {
-                            right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
-                        });
-                        ui.label(
-                            RichText::new(format!(
-                                "Splits {} words into {} feedback groups. Largest:",
-                                count(self.candidates.len()),
-                                score.buckets.len()
-                            ))
-                            .font(regular(11.5))
-                            .color(p.muted),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Expected {:.2} guesses total",
-                                    score.expected_guesses
-                                ))
-                                .font(semibold(11.5))
-                                .color(p.text),
-                            );
-                            expected_guesses_bar(ui, p, score.expected_guesses, 6.0, 72.0, 5.0);
-                        });
-                        ui.add_space(4.0);
-                        let shown_groups: Vec<(Pattern, usize)> =
-                            groups.iter().take(8).copied().collect();
-                        let gap = 8.0;
-                        let available = ui.available_width().max(1.0);
-                        let min_group = 138.0;
-                        let columns = (((available + gap) / (min_group + gap)).floor() as usize)
-                            .clamp(1, 4);
-                        let group_width = ((available - gap * (columns as f32 - 1.0))
-                            / columns as f32)
-                            .clamp(80.0, available);
-                        let pattern_len = score.guess.chars().count().max(1) as f32;
-                        let min_cell = if pattern_len > 8.0 { 4.0 } else { 8.0 };
-                        for row in shown_groups.chunks(columns) {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for (pattern, count) in row {
-                                    let future = expected_guesses_after_group(*pattern, *count);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(group_width, 70.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            ui.set_width(group_width);
-                                            Frame::new()
-                                                .fill(p.surface)
-                                                .stroke(Stroke::new(1.0_f32, p.border))
-                                                .corner_radius(9)
-                                                .inner_margin(Margin::symmetric(7, 6))
-                                                .show(ui, |ui| {
-                                                    let inner = (group_width - 14.0).max(24.0);
-                                                    ui.set_width(inner);
-                                                    let cell = ((inner
-                                                        - 32.0
-                                                        - 2.0 * (pattern_len - 1.0))
-                                                        / pattern_len)
-                                                        .clamp(min_cell, 18.0)
-                                                        .floor();
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                                        pattern_row(
-                                                            ui,
-                                                            p,
-                                                            &score.guess,
-                                                            *pattern,
-                                                            cell,
-                                                        );
-                                                        ui.with_layout(
-                                                            Layout::right_to_left(Align::Center),
-                                                            |ui| {
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "×{count}"
-                                                                    ))
-                                                                    .font(mono(10.5))
-                                                                    .color(p.muted),
-                                                                );
-                                                            },
-                                                        );
-                                                    });
-                                                    ui.add_space(4.0);
-                                                    expected_guesses_bar(
-                                                        ui,
-                                                        p,
-                                                        future,
-                                                        6.0,
-                                                        ui.available_width().max(20.0),
-                                                        5.0,
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "{:.2} more expected guesses for this group",
-                                                        future
-                                                    ));
-                                                    ui.add_space(2.0);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format!(
-                                                                "≈{future:.1} more"
-                                                            ))
-                                                            .font(regular(10.5))
-                                                            .color(p.faint),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-                        }
-                        if groups.len() > 8 {
-                            ui.label(
-                                RichText::new(format!("+{} more", groups.len() - 8))
-                                    .font(regular(11.5))
-                                    .color(p.faint),
-                            );
-                        }
+                    ui.add_space(8.0);
+                    let tile_gap = 5.0;
+                    let cell = ((ui.available_width() - (len - 1.0) * tile_gap) / len)
+                        .clamp(28.0, 46.0)
+                        .floor();
+                    let tiles = lattice_tiles(ui, p, &score.guess, cell, tile_gap, true);
+                    if tiles.clicked() {
+                        newly_clicked = Some(score.guess.clone());
                     }
-                });
-            ui.add_space(5.0);
-        }
+                    tiles.on_hover_text("Click for the feedback breakdown");
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        if panel_button(ui, p, "Use this guess", true)
+                            .on_hover_text("Fill this guess into Guess feedback")
+                            .clicked()
+                        {
+                            fill_guess = Some(score.guess.clone());
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.2} bits", score.entropy_bits))
+                                .font(mono(11.5))
+                                .color(p.on_panel),
+                        );
+                        ui.label(
+                            RichText::new("·")
+                                .font(regular(11.5))
+                                .color(p.on_panel_faint),
+                        );
+                        ui.label(
+                            RichText::new(format!("worst case {}", score.worst_case))
+                                .font(mono(11.5))
+                                .color(p.on_panel_muted),
+                        );
+                        ui.label(
+                            RichText::new("·")
+                                .font(regular(11.5))
+                                .color(p.on_panel_faint),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.2} expected", score.expected_remaining))
+                                .font(mono(11.5))
+                                .color(p.on_panel_muted),
+                        );
+                    });
+                    if is_open {
+                        ui.add_space(8.0);
+                        self.guess_breakdown_ui(ui, p, score);
+                    }
+                    if rank + 1 < scores.len() {
+                        ui.add_space(10.0);
+                        divider_on_ink(ui, p);
+                        ui.add_space(10.0);
+                    }
+                } else {
+                    let fill = if is_open { p.panel_border } else { p.panel_row };
+                    let stroke = if is_open || is_info {
+                        p.signal
+                    } else {
+                        p.panel_border
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, stroke))
+                        .corner_radius(12)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            let narrow_row = ui.available_width() < 280.0;
+                            let tile_gap = if narrow_row { 3.0 } else { 4.0 };
+                            let icon_size = if narrow_row { 26.0 } else { 28.0 };
+                            let reserve = 64.0 + icon_size + 18.0;
+                            let cell = ((ui.available_width() - reserve - (len - 1.0) * tile_gap)
+                                / len)
+                                .clamp(12.0, 26.0)
+                                .floor();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(format!("{}", rank + 1))
+                                        .font(mono_bold(14.0))
+                                        .color(p.on_panel_faint),
+                                );
+                                let tiles =
+                                    panel_mini_tiles(ui, p, &score.guess, cell, tile_gap, true);
+                                if tiles.clicked() {
+                                    newly_clicked = Some(score.guess.clone());
+                                }
+                                tiles.on_hover_text("Click for the feedback breakdown");
+                                if panel_button(ui, p, "Use", false)
+                                    .on_hover_text("Fill into guess feedback")
+                                    .clicked()
+                                {
+                                    fill_guess = Some(score.guess.clone());
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let info =
+                                        panel_icon_button(ui, p, Icon::Info, "", icon_size, false);
+                                    let info = if is_info {
+                                        info
+                                    } else {
+                                        info.on_hover_ui(|ui| guess_info_ui(ui, p, score))
+                                    };
+                                    if is_info {
+                                        anchor_update = Some(info.rect);
+                                    }
+                                    if info.clicked() {
+                                        if is_info {
+                                            clear_info = true;
+                                        } else {
+                                            toggle_info = Some((score.guess.clone(), info.rect));
+                                        }
+                                    }
+                                });
+                            });
+                            if is_open {
+                                ui.add_space(8.0);
+                                self.guess_breakdown_ui(ui, p, score);
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+            }
 
+            if !scores.is_empty() {
+                ui.add_space(2.0);
+                let footer = if cache_only {
+                    "All recommendations come from the pre-computed cache. Click a guess for feedback groups and expected guesses."
+                } else if has_cache {
+                    "Cached recommendations come first; live ranking fills the remaining slots. Click a guess for details."
+                } else {
+                    "Click a guess to see feedback groups and expected guesses. Hover the info icon for details."
+                };
+                ui.label(
+                    RichText::new(footer)
+                        .font(regular(11.5))
+                        .color(p.on_panel_muted),
+                );
+            }
+        });
+
+        if toggle_pool {
+            self.toggle_remaining_only();
+        }
+        if clear_info {
+            self.info_open = None;
+            self.info_anchor = None;
+        }
+        if let Some((guess, rect)) = toggle_info {
+            self.info_open = Some(guess);
+            self.info_anchor = Some(rect);
+        }
+        if let Some(rect) = anchor_update {
+            self.info_anchor = Some(rect);
+        }
         if let Some(clicked) = newly_clicked {
             if expanded.as_deref() == Some(clicked.as_str()) {
                 expanded = None;
@@ -2274,19 +2274,181 @@ impl WordApp {
             let ctx = ui.ctx().clone();
             self.fill_guess_feedback(&ctx, &guess);
         }
-
-        if !scores.is_empty() {
-            ui.add_space(2.0);
-            let footer = if self.rank.job.is_none() && !self.rank.cached_scores.is_empty() {
-                "All recommendations come from the pre-computed cache. Click a guess for feedback groups and expected guesses."
-            } else if !self.rank.cached_scores.is_empty() {
-                "Cached recommendations come first; live ranking fills the remaining slots. Click a guess for details."
-            } else {
-                "Click a guess to see feedback groups and expected guesses. Hover the info icon for details."
-            };
-            ui.label(RichText::new(footer).font(regular(11.5)).color(p.muted));
-        }
     }
+
+    /// The expanded feedback breakdown for one ranked guess, drawn as a paper card on the ink panel.
+    fn guess_breakdown_ui(&self, ui: &mut Ui, p: &Palette, score: &GuessScore) {
+        Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(12)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Splits {} words into {} feedback groups. Largest:",
+                        count(self.candidates.len()),
+                        score.buckets.len()
+                    ))
+                    .font(regular(11.5))
+                    .color(p.muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Expected {:.2} guesses total",
+                            score.expected_guesses
+                        ))
+                        .font(semibold(11.5))
+                        .color(p.text),
+                    );
+                    expected_guesses_bar(ui, p, score.expected_guesses, 6.0, 72.0, 5.0);
+                });
+                ui.add_space(4.0);
+                let mut groups = score.buckets.clone();
+                groups
+                    .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                let shown_groups: Vec<(Pattern, usize)> = groups.iter().take(8).copied().collect();
+                let gap = 8.0;
+                let available = ui.available_width().max(1.0);
+                let min_group = 138.0;
+                let columns =
+                    (((available + gap) / (min_group + gap)).floor() as usize).clamp(1, 4);
+                let group_width = ((available - gap * (columns as f32 - 1.0)) / columns as f32)
+                    .clamp(80.0, available);
+                let pattern_len = score.guess.chars().count().max(1) as f32;
+                let min_cell = if pattern_len > 8.0 { 4.0 } else { 8.0 };
+                for row in shown_groups.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (pattern, count) in row {
+                            let future = expected_guesses_after_group(*pattern, *count);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(group_width, 70.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(group_width);
+                                    Frame::new()
+                                        .fill(p.surface_alt)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(9)
+                                        .inner_margin(Margin::symmetric(7, 6))
+                                        .show(ui, |ui| {
+                                            let inner = (group_width - 14.0).max(24.0);
+                                            ui.set_width(inner);
+                                            let cell = ((inner - 32.0 - 2.0 * (pattern_len - 1.0))
+                                                / pattern_len)
+                                                .clamp(min_cell, 18.0)
+                                                .floor();
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                pattern_row(ui, p, &score.guess, *pattern, cell);
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("×{count}"))
+                                                                .font(mono(10.5))
+                                                                .color(p.muted),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            expected_guesses_bar(
+                                                ui,
+                                                p,
+                                                future,
+                                                6.0,
+                                                ui.available_width().max(20.0),
+                                                5.0,
+                                            )
+                                            .on_hover_text(format!(
+                                                "{:.2} more expected guesses for this group",
+                                                future
+                                            ));
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("≈{future:.1} more"))
+                                                        .font(regular(10.5))
+                                                        .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if groups.len() > 8 {
+                    ui.label(
+                        RichText::new(format!("+{} more", groups.len() - 8))
+                            .font(regular(11.5))
+                            .color(p.faint),
+                    );
+                }
+            });
+    }
+}
+
+/// Luck of a played guess: 50 is the expected amount of information, above 50 is luckier.
+fn guess_luck(guess: &str, pattern: Pattern, candidates: &[String]) -> Option<u8> {
+    let played = score_guess(guess, candidates)?;
+    let remaining = played
+        .buckets
+        .iter()
+        .find(|(bucket_pattern, _)| *bucket_pattern == pattern)
+        .map(|(_, count)| *count)?;
+    if remaining == 0 {
+        return None;
+    }
+    let n = candidates.len() as f64;
+    let info_for_count = |count: usize| (n / count as f64).log2();
+    let actual = info_for_count(remaining);
+    let expected = played.entropy_bits;
+    let min_info = played
+        .buckets
+        .iter()
+        .map(|(_, count)| info_for_count(*count))
+        .fold(f64::INFINITY, f64::min);
+    let max_info = played
+        .buckets
+        .iter()
+        .map(|(_, count)| info_for_count(*count))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let luck = if played.buckets.len() <= 1 || max_info - min_info <= 1e-12 {
+        50.0
+    } else if actual >= expected {
+        let span = (max_info - expected).max(1e-12);
+        50.0 + 49.0 * ((actual - expected) / span).clamp(0.0, 1.0)
+    } else {
+        let span = (expected - min_info).max(1e-12);
+        50.0 - 50.0 * ((expected - actual) / span).clamp(0.0, 1.0)
+    };
+    Some(luck.round().clamp(0.0, 99.0) as u8)
+}
+
+fn hero_rank_badge(ui: &mut Ui, p: &Palette, label: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(9), p.accent);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label.to_owned(),
+        mono_bold(15.0),
+        p.on_accent,
+    );
+    response
+}
+
+fn divider_on_ink(ui: &mut Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0, p.panel_border);
 }
 
 // ---------------------------------------------------------------------------
@@ -2352,6 +2514,60 @@ impl WordApp {
         if clicked_outside {
             self.info_open = None;
         }
+    }
+
+    fn show_help_modal(&mut self, ctx: &Context, p: &Palette) {
+        if !self.help_open {
+            return;
+        }
+        let mut open = self.help_open;
+        let mut close = false;
+        let steps: [(&str, &str); 4] = [
+            (
+                "Add clues",
+                "In Letter clues, pick a letter and click the cells where it can go. Or paste masks such as _R___.",
+            ),
+            (
+                "Add a guess",
+                "In Guess feedback, type a guess and press Add. Click its tiles to cycle grey → yellow → green. Right-click a tile to pick a colour.",
+            ),
+            (
+                "Read the possibilities",
+                "The right side lists every word that still fits your clues. Click a word to copy it.",
+            ),
+            (
+                "Pick the next guess",
+                "Next guesses ranks the best words to play. Click a word for its feedback breakdown. Use the arrow to fill it into Guess feedback.",
+            ),
+        ];
+        egui::Window::new("How to use Word Lattice")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                for (index, (title, body)) in steps.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}", index + 1))
+                                .font(mono(12.0))
+                                .color(p.accent),
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(*title).font(semibold(14.0)).color(p.text));
+                            ui.label(RichText::new(*body).font(regular(12.5)).color(p.muted));
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.horizontal(|ui| {
+                    if button(ui, p, ButtonKind::Primary, "Got it", true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        self.help_open = open && !close;
     }
 
     fn show_paste_modal(&mut self, ctx: &Context, p: &Palette) {
@@ -2730,7 +2946,7 @@ fn letter_badge(ui: &mut Ui, p: &Palette, letter: char, size: f32) -> Response {
         rect.center(),
         Align2::CENTER_CENTER,
         letter.to_string(),
-        semibold(size * 0.48),
+        mono_bold(size * 0.46),
         p.accent,
     );
     response

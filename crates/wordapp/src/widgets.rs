@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use wordcore::wordle::Cell;
 
-use crate::theme::{medium, semibold, Palette};
+use crate::theme::{medium, mono, mono_bold, semibold, Palette};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -123,7 +123,7 @@ pub fn brand_mark(ui: &mut Ui, p: &Palette) -> Response {
         );
         let tile = Rect::from_min_size(min, Vec2::splat(cell));
         let fill = if !lit {
-            with_alpha(p.on_accent, 48)
+            with_alpha(p.on_accent, 44)
         } else if column == 1 && row == 1 {
             p.yellow_fill
         } else {
@@ -183,7 +183,7 @@ pub fn clue_cell(
             rect.center(),
             Align2::CENTER_CENTER,
             letter.to_ascii_uppercase().to_string(),
-            semibold(size * 0.45),
+            mono_bold(size * 0.44),
             p.on_green,
         );
     } else if allowed {
@@ -191,7 +191,7 @@ pub fn clue_cell(
             rect.center(),
             Align2::CENTER_CENTER,
             letter.to_ascii_uppercase().to_string(),
-            semibold(size * 0.45),
+            mono_bold(size * 0.44),
             p.accent,
         );
     } else {
@@ -245,7 +245,7 @@ pub fn feedback_tile(ui: &mut Ui, p: &Palette, letter: char, state: Cell, size: 
         rect.center(),
         Align2::CENTER_CENTER,
         letter.to_ascii_uppercase().to_string(),
-        semibold(size * 0.44),
+        mono_bold(size * 0.42),
         text_color,
     );
 
@@ -368,7 +368,7 @@ pub fn mini_tiles(
             tile.center(),
             Align2::CENTER_CENTER,
             character.to_ascii_uppercase().to_string(),
-            semibold(cell * 0.46),
+            mono_bold(cell * 0.44),
             text_color,
         );
     }
@@ -406,7 +406,7 @@ pub fn pattern_row(
             tile.center(),
             Align2::CENTER_CENTER,
             character.to_ascii_uppercase().to_string(),
-            semibold(cell * 0.5),
+            mono_bold(cell * 0.48),
             text_color,
         );
     }
@@ -446,6 +446,41 @@ pub fn expected_guesses_bar(
     response.on_hover_text(format!("{value:.2} expected guesses (scale 0–{max:.0})"))
 }
 
+/// A small labelled bar for a 0..99 score.
+pub fn score_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: u8,
+    color: Color32,
+    tooltip: &str,
+) -> Response {
+    let response = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(RichText::new(label).font(medium(11.5)).color(p.muted));
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 5.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            let corner = CornerRadius::same(3);
+            painter.rect_filled(rect, corner, p.surface_strong);
+            let fraction = (value as f32 / 99.0).clamp(0.0, 1.0);
+            if fraction > 0.0 {
+                let filled = Rect::from_min_size(
+                    rect.min,
+                    Vec2::new(rect.width() * fraction, rect.height()),
+                );
+                painter.rect_filled(filled, corner, color);
+            }
+            ui.label(
+                RichText::new(value.to_string())
+                    .font(mono(11.5))
+                    .color(p.text),
+            );
+        })
+        .response;
+    response.on_hover_text(tooltip)
+}
+
 pub fn progress_bar(ui: &mut Ui, p: &Palette, fraction: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -472,4 +507,232 @@ pub fn fixed_mask(letter_at: impl Fn(usize) -> Option<u8>, len: usize) -> u32 {
 pub fn divider(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0, p.border);
+}
+
+/// The faint graph-paper grid that sits behind the whole workbench.
+pub fn page_grid_shape(rect: Rect, p: &Palette) -> Shape {
+    let step = 32.0;
+    let stroke = Stroke::new(1.0_f32, p.page_grid);
+    let mut lines: Vec<Shape> = Vec::new();
+    let mut x = rect.left() - rect.left().rem_euclid(step);
+    while x <= rect.right() {
+        lines.push(Shape::line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            stroke,
+        ));
+        x += step;
+    }
+    let mut y = rect.top() - rect.top().rem_euclid(step);
+    while y <= rect.bottom() {
+        lines.push(Shape::line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            stroke,
+        ));
+        y += step;
+    }
+    Shape::Vec(lines)
+}
+
+/// A tinted panel with a faint lattice grid drawn behind its content.
+pub fn lattice_panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let grid_index = ui.painter().add(Shape::Noop);
+    let margin = if ui.available_width() < 380.0 { 12 } else { 16 };
+    let inner = Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.panel_border))
+        .corner_radius(18)
+        .inner_margin(Margin::same(margin))
+        .show(ui, add);
+    let rect = inner.response.rect.shrink(1.0);
+    let step = 24.0;
+    let stroke = Stroke::new(1.0_f32, p.lattice_line);
+    let mut lines: Vec<Shape> = Vec::new();
+    let mut x = rect.left() + step;
+    while x < rect.right() - 6.0 {
+        lines.push(Shape::line_segment(
+            [
+                Pos2::new(x, rect.top() + 6.0),
+                Pos2::new(x, rect.bottom() - 6.0),
+            ],
+            stroke,
+        ));
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() - 6.0 {
+        lines.push(Shape::line_segment(
+            [
+                Pos2::new(rect.left() + 6.0, y),
+                Pos2::new(rect.right() - 6.0, y),
+            ],
+            stroke,
+        ));
+        y += step;
+    }
+    ui.painter().set(grid_index, Shape::Vec(lines));
+    inner.inner
+}
+
+/// A compact sequence of tiles drawn for the tinted lattice panel.
+pub fn panel_mini_tiles(
+    ui: &mut Ui,
+    p: &Palette,
+    word: &str,
+    cell: f32,
+    gap: f32,
+    interactive: bool,
+) -> Response {
+    let count = word.chars().count();
+    let width = count as f32 * cell + count.saturating_sub(1) as f32 * gap;
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, cell), sense);
+    let painter = ui.painter_at(rect.expand(6.0));
+    let hovered = interactive && response.hovered();
+    for (index, character) in word.chars().enumerate() {
+        let min = Pos2::new(rect.left() + index as f32 * (cell + gap), rect.top());
+        let tile = Rect::from_min_size(min, Vec2::splat(cell));
+        let fill = if hovered { p.accent_soft } else { p.panel_row };
+        let border = if hovered { p.accent } else { p.panel_border };
+        painter.rect(
+            tile,
+            CornerRadius::same((cell * 0.20).round() as u8),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            tile.center(),
+            Align2::CENTER_CENTER,
+            character.to_ascii_uppercase().to_string(),
+            mono_bold(cell * 0.46),
+            p.on_panel,
+        );
+    }
+    response
+}
+
+/// Large tiles on the lattice panel, used for the best next guess.
+pub fn lattice_tiles(
+    ui: &mut Ui,
+    p: &Palette,
+    word: &str,
+    cell: f32,
+    gap: f32,
+    interactive: bool,
+) -> Response {
+    let count = word.chars().count();
+    let width = count as f32 * cell + count.saturating_sub(1) as f32 * gap;
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, cell), sense);
+    let painter = ui.painter_at(rect.expand(6.0));
+    let hovered = interactive && response.hovered();
+    for (index, character) in word.chars().enumerate() {
+        let min = Pos2::new(rect.left() + index as f32 * (cell + gap), rect.top());
+        let tile = Rect::from_min_size(min, Vec2::splat(cell));
+        let fill = if hovered { p.accent } else { p.panel_row };
+        let text_color = if hovered { p.on_accent } else { p.on_panel };
+        painter.rect_filled(tile, CornerRadius::same((cell * 0.18).round() as u8), fill);
+        painter.text(
+            tile.center(),
+            Align2::CENTER_CENTER,
+            character.to_ascii_uppercase().to_string(),
+            mono_bold(cell * 0.46),
+            text_color,
+        );
+    }
+    response
+}
+
+/// A labelled button for the lattice panel. `primary` uses the green accent.
+pub fn panel_button(ui: &mut Ui, p: &Palette, label: &str, primary: bool) -> Response {
+    let (fill, hover, fg, border, border_hover) = if primary {
+        (
+            p.accent,
+            p.accent_hover,
+            p.on_accent,
+            p.accent,
+            p.accent_hover,
+        )
+    } else {
+        (
+            p.panel_row,
+            p.accent_soft,
+            p.on_panel,
+            p.panel_border,
+            p.accent,
+        )
+    };
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.weak_bg_fill = fill;
+        visuals.widgets.inactive.bg_fill = fill;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
+        visuals.widgets.hovered.weak_bg_fill = hover;
+        visuals.widgets.hovered.bg_fill = hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, border_hover);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, fg);
+        visuals.widgets.active.weak_bg_fill = hover;
+        visuals.widgets.active.bg_fill = hover;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, border_hover);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, fg);
+        ui.add(
+            egui::Button::new(RichText::new(label).font(semibold(12.5)).color(fg))
+                .min_size(Vec2::new(0.0, 31.0))
+                .corner_radius(9),
+        )
+    })
+    .inner
+}
+
+/// A thin ranking progress bar for the lattice panel.
+pub fn panel_progress_bar(ui: &mut Ui, p: &Palette, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+    let corner = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, corner, p.panel_row);
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let filled =
+            Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, rect.height()));
+        ui.painter().rect_filled(filled, corner, p.accent);
+    }
+}
+
+/// A vertical luck bar for one played guess. The bar fills from the bottom as luck rises.
+pub fn luck_bar(ui: &mut Ui, p: &Palette, luck: u8, height: f32) -> Response {
+    let width = 34.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let bar_width = 6.0;
+    let bar_rect = Rect::from_min_size(rect.min, Vec2::new(bar_width, height));
+    let corner = CornerRadius::same(3);
+    painter.rect_filled(bar_rect, corner, p.surface_strong);
+    let fraction = (luck as f32 / 99.0).clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let filled_height = (height * fraction).max(2.0);
+        let filled = Rect::from_min_size(
+            Pos2::new(bar_rect.left(), bar_rect.bottom() - filled_height),
+            Vec2::new(bar_width, filled_height),
+        );
+        let color = if luck >= 50 { p.accent } else { p.yellow_fill };
+        painter.rect_filled(filled, corner, color);
+    }
+    painter.text(
+        Pos2::new(rect.left() + bar_width + 5.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        luck.to_string(),
+        crate::theme::mono(11.0),
+        p.muted,
+    );
+    response.on_hover_text(format!(
+        "Luck {luck}: how much information this guess gave compared with the average. 50 is average; higher is luckier."
+    ))
 }
