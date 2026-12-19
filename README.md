@@ -61,8 +61,19 @@ Windows desktop builds (`x86_64`) use the pinned Rust toolchain directly with Ca
 
 - `.github/workflows/ci.yml` runs the flake checks on Linux and macOS (both x86_64 and aarch64) and builds and tests on Windows x86_64.
 - `.github/workflows/release.yml` builds desktop artifacts for Linux and macOS (both arches), a Windows x86_64 zip, and the web bundle (on Linux). Pushing a tag such as `v0.1.0` publishes these files as a GitHub release. You can also run it manually from the Actions tab.
+- `.github/workflows/docker.yml` builds the desktop image from `Dockerfile` and pushes it to GitHub Container Registry (`ghcr.io/<owner>/wordlattice`). Tags such as `v0.1.0` push `0.1.0` and `0.1`. Run it manually from the Actions tab to push `latest`.
+- `.github/workflows/pages.yml` builds the web bundle on every push to `main` and on tags. It pushes the bundle to the `gh-pages` branch and deploys it with GitHub Pages. Set the repository Pages source to **GitHub Actions** in Settings → Pages.
 
 Nix builds run on the matching GitHub-hosted runner: `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15-intel`, and `macos-15`.
+
+## Docker
+
+The image contains the desktop app. It needs an X11 or Wayland display. On Linux, pass the display socket:
+
+```bash
+docker build -t wordlattice .
+docker run --rm -e DISPLAY="$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix wordlattice
+```
 
 ## Development shell
 
