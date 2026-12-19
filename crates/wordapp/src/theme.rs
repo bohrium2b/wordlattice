@@ -206,17 +206,9 @@ pub fn display(size: f32) -> FontId {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let proportional_fallback = fonts
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    let monospace_fallback = fonts
-        .families
-        .get(&FontFamily::Monospace)
-        .cloned()
-        .unwrap_or_default();
+    // Start from empty font definitions (egui's default fonts are not bundled) so
+    // only the subset fonts in `assets/fonts/` are compiled into the binary.
+    let mut fonts = FontDefinitions::empty();
 
     let assets: [(&str, &[u8]); 9] = [
         (
@@ -262,41 +254,34 @@ pub fn install_fonts(ctx: &egui::Context) {
             .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
     }
 
-    let with_fallback = |name: &str| {
-        let mut family = vec![name.to_owned()];
-        family.extend(proportional_fallback.iter().cloned());
-        family
-    };
+    let single = |name: &str| vec![name.to_owned()];
     fonts
         .families
-        .insert(FontFamily::Proportional, with_fallback("inter-regular"));
+        .insert(FontFamily::Proportional, single("inter-regular"));
     fonts
         .families
-        .insert(family(FAMILY_MEDIUM), with_fallback("inter-medium"));
+        .insert(family(FAMILY_MEDIUM), single("inter-medium"));
     fonts
         .families
-        .insert(family(FAMILY_SEMIBOLD), with_fallback("inter-semibold"));
+        .insert(family(FAMILY_SEMIBOLD), single("inter-semibold"));
     fonts
         .families
-        .insert(family(FAMILY_BOLD), with_fallback("inter-bold"));
+        .insert(family(FAMILY_BOLD), single("inter-bold"));
     fonts
         .families
-        .insert(family(FAMILY_DISPLAY), with_fallback("fraunces-semibold"));
+        .insert(family(FAMILY_DISPLAY), single("fraunces-semibold"));
     fonts
         .families
-        .insert(family(FAMILY_DISPLAY_BOLD), with_fallback("fraunces-bold"));
-
-    let mut mono_family = vec!["jetbrains-mono".to_owned()];
-    mono_family.extend(monospace_fallback.clone());
+        .insert(family(FAMILY_DISPLAY_BOLD), single("fraunces-bold"));
     fonts
         .families
-        .insert(FontFamily::Monospace, mono_family.clone());
-    fonts.families.insert(family(FAMILY_MONO), mono_family);
-    let mut mono_bold_family = vec!["jetbrains-mono-bold".to_owned()];
-    mono_bold_family.extend(monospace_fallback);
+        .insert(FontFamily::Monospace, single("jetbrains-mono"));
     fonts
         .families
-        .insert(family(FAMILY_MONO_BOLD), mono_bold_family);
+        .insert(family(FAMILY_MONO), single("jetbrains-mono"));
+    fonts
+        .families
+        .insert(family(FAMILY_MONO_BOLD), single("jetbrains-mono-bold"));
 
     ctx.set_fonts(fonts);
 }

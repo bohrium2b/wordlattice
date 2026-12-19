@@ -857,7 +857,15 @@ fn patterns_round_trip_through_cells_and_support_set() {
     assert_eq!(pattern.len(), 4);
 
     let from_symbols = Pattern::from_symbols("GYXG").unwrap();
-    assert_eq!(from_symbols.code(), from_symbols.cells().iter().enumerate().map(|(i, c)| *c as u32 * 3u32.pow(i as u32)).sum::<u32>());
+    assert_eq!(
+        from_symbols.code(),
+        from_symbols
+            .cells()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| *c as u32 * 3u32.pow(i as u32))
+            .sum::<u32>()
+    );
     assert!(Pattern::from_cells(&[]).is_err());
     assert!(Pattern::from_cells(&[Cell::Gray; 16]).is_err());
     assert_eq!(Cell::from_digit(0), Cell::Gray);
@@ -906,7 +914,9 @@ fn ranking_job_filters_invalid_and_duplicate_guesses() {
     assert_eq!(job.total_guesses(), 2);
     let results = job.finish();
     assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|score| score.guess == "crane" || score.guess == "slate"));
+    assert!(results
+        .iter()
+        .all(|score| score.guess == "crane" || score.guess == "slate"));
 }
 
 #[test]
@@ -942,13 +952,14 @@ fn lookahead_handles_empty_answers_and_limits_beyond_window() {
         RankingMode::Lookahead,
     );
     assert_eq!(many.len(), guesses.len());
-    let ordered = order_scores_by_lookahead(
-        &answers,
-        rank_guesses(&answers, &guesses, guesses.len()),
-    );
+    let ordered =
+        order_scores_by_lookahead(&answers, rank_guesses(&answers, &guesses, guesses.len()));
     assert_eq!(ordered, many);
 
-    assert_eq!(expected_guesses_after_group(score("crane", "crane").unwrap(), 0), 0.0);
+    assert_eq!(
+        expected_guesses_after_group(score("crane", "crane").unwrap(), 0),
+        0.0
+    );
 }
 
 #[test]
@@ -959,17 +970,27 @@ fn solver_supports_word_lengths_from_three_to_fifteen() {
     let ranked = rank_guesses_with(&answers, &guesses, 4, RankingMode::Lookahead);
     assert_eq!(ranked.len(), 4);
     assert_eq!(ranked[0].guess, "bat");
-    assert!(ranked.iter().all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 4));
+    assert!(ranked
+        .iter()
+        .all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 4));
 
     // Six- and seven-letter words take the vector-count path.
     for (answers, guesses) in [
-        (strings(&["cranky", "crates", "crayon"]), strings(&["cranky", "crates", "crayon"])),
-        (strings(&["crankyy", "cratesy", "crayony"]), strings(&["crankyy", "cratesy", "crayony"])),
+        (
+            strings(&["cranky", "crates", "crayon"]),
+            strings(&["cranky", "crates", "crayon"]),
+        ),
+        (
+            strings(&["crankyy", "cratesy", "crayony"]),
+            strings(&["crankyy", "cratesy", "crayony"]),
+        ),
     ] {
         let len = answers[0].len();
         let ranked = rank_guesses_with(&answers, &guesses, 3, RankingMode::Lookahead);
         assert_eq!(ranked.len(), 3);
-        assert!(ranked.iter().all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 3));
+        assert!(ranked
+            .iter()
+            .all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 3));
         assert_eq!(score_guess(&guesses[0], &answers).unwrap().buckets.len(), 3);
         let _ = len;
     }
@@ -1018,20 +1039,35 @@ fn wordlebot_skill_helper_handles_best_weak_zero_info_and_bad_input() {
     let candidates = strings(&["crane", "slate"]);
     let green = score("crane", "crane").unwrap();
     let split = score("crane", "slate").unwrap();
-    assert_eq!(score_guess_skill("crane", green, &candidates, "crane"), Some(99));
-    assert_eq!(score_guess_skill("crane", split, &candidates, "crane"), Some(99));
+    assert_eq!(
+        score_guess_skill("crane", green, &candidates, "crane"),
+        Some(99)
+    );
+    assert_eq!(
+        score_guess_skill("crane", split, &candidates, "crane"),
+        Some(99)
+    );
 
     let zero_info_pattern = score("slate", "crane").unwrap();
     let skill = score_guess_skill("slate", zero_info_pattern, &candidates, "crane");
     assert!(skill.is_some());
 
     let bad_pattern = Pattern::from_symbols("GGGXX").unwrap();
-    assert_eq!(score_guess_skill("crane", bad_pattern, &candidates, "crane"), None);
-    assert_eq!(score_guess_skill("crane", green, &candidates, "nope!"), None);
+    assert_eq!(
+        score_guess_skill("crane", bad_pattern, &candidates, "crane"),
+        None
+    );
+    assert_eq!(
+        score_guess_skill("crane", green, &candidates, "nope!"),
+        None
+    );
 
     let single = strings(&["crane"]);
     let no_info = score("audio", "crane").unwrap();
-    assert_eq!(score_guess_skill("audio", no_info, &single, "crane"), Some(0));
+    assert_eq!(
+        score_guess_skill("audio", no_info, &single, "crane"),
+        Some(0)
+    );
 }
 
 #[test]
@@ -1046,7 +1082,10 @@ fn wordlebot_skill_helper_agrees_with_played_guess_scoring() {
         .unwrap();
     let best = cached_guess(BookUniverse::Answers, "crane", &[]).unwrap();
     let full = score_played_guess("crane", &[], "crane", largest).unwrap();
-    assert_eq!(score_guess_skill("crane", largest, &candidates, best), Some(full.skill));
+    assert_eq!(
+        score_guess_skill("crane", largest, &candidates, best),
+        Some(full.skill)
+    );
     assert_eq!(full.skill, 99);
 }
 
@@ -1064,7 +1103,10 @@ fn opening_book_lookup_is_case_insensitive_and_respects_limits() {
     let many = cached_recommendations(BookUniverse::Answers, "crane", &history, 99);
     assert_eq!(many.len(), 2);
     assert_eq!(one[0], many[0]);
-    assert_eq!(cached_guess(BookUniverse::Answers, "crane", &[]), Some("crane"));
+    assert_eq!(
+        cached_guess(BookUniverse::Answers, "crane", &[]),
+        Some("crane")
+    );
 
     assert_eq!(starter_ranking("CRANE"), starter_ranking("crane"));
     assert!(starter_ranking("crane").is_some());
@@ -1074,9 +1116,21 @@ fn opening_book_lookup_is_case_insensitive_and_respects_limits() {
 #[test]
 fn score_played_guess_rejects_bad_shapes_and_unknown_patterns() {
     let pattern = score("crane", "slate").unwrap();
-    assert!(score_played_guess("crane", &[], "crane", Pattern::from_symbols("GGGG").unwrap()).is_none());
+    assert!(score_played_guess(
+        "crane",
+        &[],
+        "crane",
+        Pattern::from_symbols("GGGG").unwrap()
+    )
+    .is_none());
     assert!(score_played_guess("crane", &[], "cr4ne", pattern).is_none());
-    assert!(score_played_guess("crane", &[], "crane", Pattern::from_symbols("GGGGY").unwrap()).is_none());
+    assert!(score_played_guess(
+        "crane",
+        &[],
+        "crane",
+        Pattern::from_symbols("GGGGY").unwrap()
+    )
+    .is_none());
     assert!(score_played_guess(
         "crane",
         &[("crane", Pattern::from_symbols("GGGG").unwrap())],

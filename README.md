@@ -20,7 +20,7 @@ Word Lattice is a clue-first Wordle workbench. Enter what you know about a word 
 | --- | --- |
 | `crates/wordcore/` | Core library: Wordle scoring, letter clues, constraints, candidate filtering, and guess ranking. |
 | `crates/wordapp/` | Desktop and web UI built with `eframe` / `egui`. |
-| `assets/fonts/` | Inter and JetBrains Mono fonts with their licence files. |
+| `assets/fonts/` | Inter, Fraunces and JetBrains Mono fonts with their licence files. The files are subsets (ASCII and UI punctuation) to keep the web bundle small. |
 | `assets/words/` | Official Wordle answer and accepted-guess lists. |
 | `web/` | HTML shell and loading screen for the web build. |
 | `scripts/build-web.sh` | Builds the WebAssembly bundle into `dist/`. |

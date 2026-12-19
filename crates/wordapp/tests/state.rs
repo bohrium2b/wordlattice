@@ -101,7 +101,13 @@ fn share_codes_reject_oversized_and_malformed_codes() {
     assert!(error.contains("too long"), "{error}");
 
     let whitespace = format!("  {}\n", shared_example().share_code());
-    assert_eq!(PuzzleData::from_share_code(&whitespace).unwrap().clues.len(), 4);
+    assert_eq!(
+        PuzzleData::from_share_code(&whitespace)
+            .unwrap()
+            .clues
+            .len(),
+        4
+    );
 }
 
 #[test]

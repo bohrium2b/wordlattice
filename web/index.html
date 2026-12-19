@@ -9,6 +9,8 @@
     />
     <meta name="theme-color" content="#f4f4f9" />
     <title>Word Lattice — clue-first Wordle workbench</title>
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="modulepreload" href="./wordlattice.js" />
     <style>
       :root {
         color-scheme: light dark;
@@ -61,6 +63,24 @@
         height: 100dvh;
         outline: none;
         touch-action: none;
+      }
+
+      #wordlattice-canvas:focus-visible {
+        outline: 3px solid var(--accent);
+        outline-offset: -3px;
+      }
+
+      .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        padding: 0;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border: 0;
       }
 
       #boot {
@@ -219,11 +239,21 @@
     </style>
   </head>
   <body>
-    <canvas
-      id="wordlattice-canvas"
-      aria-label="Word Lattice interactive clue board and solver"
-      tabindex="0"
-    ></canvas>
+    <main>
+      <h1 class="visually-hidden">Word Lattice</h1>
+      <p id="app-help" class="visually-hidden">
+        Clue-first Wordle workbench. The board is drawn on a canvas. Use Tab and
+        Shift+Tab to move between controls, Enter or Space to activate a control,
+        and the arrow keys to move through option lists.
+      </p>
+      <canvas
+        id="wordlattice-canvas"
+        role="application"
+        aria-label="Word Lattice interactive clue board and solver"
+        aria-describedby="app-help"
+        tabindex="0"
+      ></canvas>
+    </main>
 
     <div id="boot" role="status" aria-live="polite">
       <div class="boot-card">
@@ -251,6 +281,22 @@
       const boot = document.getElementById("boot");
       const errorBox = document.getElementById("boot-error");
 
+      // eframe adds an unlabeled <input> to capture keyboard and IME text.
+      // Give it an accessible name so it passes form-label checks.
+      function labelTextAgent() {
+        for (const input of document.querySelectorAll("body > input")) {
+          if (input.dataset.wordlatticeLabel) continue;
+          input.dataset.wordlatticeLabel = "true";
+          input.setAttribute("aria-label", "Word Lattice text input");
+          input.setAttribute("autocomplete", "off");
+          input.setAttribute("spellcheck", "false");
+        }
+      }
+      new MutationObserver(labelTextAgent).observe(document.body, {
+        childList: true,
+      });
+      labelTextAgent();
+
       function fail(title, detail) {
         document.body.classList.remove("ready");
         document.body.classList.add("failed");
@@ -273,6 +319,7 @@
           const { default: init, start } = await import("./wordlattice.js");
           await init();
           await start("wordlattice-canvas");
+          labelTextAgent();
           document.body.classList.add("ready");
           window.setTimeout(() => {
             boot.hidden = true;
