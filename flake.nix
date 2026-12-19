@@ -3,7 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
-    nixpkgs-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
     crane.url = "github:ipetkov/crane";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -15,7 +14,6 @@
     {
       self,
       nixpkgs,
-      nixpkgs-darwin,
       crane,
       rust-overlay,
     }:
@@ -25,7 +23,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
 
@@ -46,11 +43,7 @@
       perSystem = forAllSystems (
         system:
         let
-          # nixpkgs 26.11 dropped x86_64-darwin. Use the 26.05 Darwin branch for Intel macOS;
-          # it has an older wasm-bindgen-cli, so web is built on the other systems.
-          isIntelDarwin = system == "x86_64-darwin";
-          hasWeb = !isIntelDarwin;
-          pkgs = import (if isIntelDarwin then nixpkgs-darwin else nixpkgs) {
+          pkgs = import nixpkgs {
             inherit system;
             overlays = [ (import rust-overlay) ];
           };
@@ -214,8 +207,6 @@
               }
             );
             fmt = craneLib.cargoFmt { inherit src; };
-          }
-          // lib.optionalAttrs hasWeb {
             inherit web;
           };
         in
@@ -223,8 +214,6 @@
           packages = {
             default = desktop;
             wordapp = desktop;
-          }
-          // lib.optionalAttrs hasWeb {
             inherit web;
           };
 
@@ -239,8 +228,8 @@
             packages = [
               rustToolchain
               pkgs.python3
-            ]
-            ++ lib.optional hasWeb wasmBindgen;
+              wasmBindgen
+            ];
             nativeBuildInputs = commonArgs.nativeBuildInputs;
             buildInputs = commonArgs.buildInputs;
             shellHook = ''
@@ -261,8 +250,6 @@
               type = "app";
               program = "${desktop}/bin/wordlattice";
             };
-          }
-          // lib.optionalAttrs hasWeb {
             serve = {
               type = "app";
               program = "${serve}/bin/wordlattice-serve";
