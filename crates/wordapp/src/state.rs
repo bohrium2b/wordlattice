@@ -201,7 +201,19 @@ mod tests {
     fn hash_parser_only_accepts_puzzle_fragments() {
         assert_eq!(share_code_from_hash("#p=abc"), Some("abc"));
         assert_eq!(share_code_from_hash("p=abc&x=1"), Some("abc"));
+        assert_eq!(share_code_from_hash("p=abc&theme=dark"), Some("abc"));
+        assert_eq!(share_code_from_hash("#p=abc&x=1"), Some("abc"));
         assert_eq!(share_code_from_hash("#theme=dark"), None);
         assert_eq!(share_code_from_hash("#p="), None);
+        assert_eq!(share_code_from_hash("#p=&x=1"), None);
+        assert_eq!(share_code_from_hash(""), None);
+        assert_eq!(share_code_from_hash("#xp=abc"), None);
+    }
+
+    #[test]
+    fn theme_mode_toggles_between_light_and_dark() {
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
     }
 }

@@ -28,7 +28,7 @@ Word Lattice is a clue-first Wordle workbench. Enter what you know about a word 
 
 ## Build with Nix
 
-The flake provides desktop packages and checks for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`. The web bundle and `serve` app are available for all of these except `x86_64-darwin`: nixpkgs 26.11 dropped Intel macOS support, so that system uses the 26.05 Darwin branch, which ships an older `wasm-bindgen-cli` than `Cargo.lock`. GitHub Actions builds the web bundle on Linux.
+The flake provides desktop packages, the web bundle, and checks for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`. Intel macOS (`x86_64-darwin`) is not supported.
 
 ```bash
 # Desktop app for the current system
@@ -39,13 +39,12 @@ nix build
 # Desktop app for a specific system
 nix build .#packages.x86_64-linux.default
 nix build .#packages.aarch64-linux.default
-nix build .#packages.x86_64-darwin.default
 nix build .#packages.aarch64-darwin.default
 
-# Web bundle (static files in ./result/; not on x86_64-darwin)
+# Web bundle (static files in ./result/)
 nix build .#web
 
-# Serve the built web bundle at http://localhost:8080 (not on x86_64-darwin)
+# Serve the built web bundle at http://localhost:8080
 nix run .#serve
 
 # Run tests, clippy, formatting, desktop build, and web build
@@ -55,17 +54,17 @@ nix flake check --system x86_64-linux
 
 Nix flakes only copy files tracked by Git. If you add a new source file, stage it first with `git add <file>` (a commit is not needed) before running `nix build`.
 
-Windows desktop builds (`x86_64`) use the pinned Rust toolchain directly with Cargo, not Nix. On Intel macOS (`x86_64-darwin`), build the web bundle on Linux, in CI, or with `cargo` and a matching `wasm-bindgen-cli` outside the flake.
+Windows desktop builds (`x86_64`) use the pinned Rust toolchain directly with Cargo, not Nix.
 
 ## GitHub Actions
 
-- `.github/workflows/ci.yml` runs the flake checks on Linux and macOS (both x86_64 and aarch64) and builds and tests on Windows x86_64.
+- `.github/workflows/ci.yml` runs the flake checks on Linux (x86_64 and aarch64) and Apple Silicon macOS (aarch64) and builds and tests on Windows x86_64.
 - `.github/workflows/release-plz.yml` runs release-plz on every push to `main`. It opens a release PR that bumps the version in `Cargo.toml` and `Cargo.lock` and updates the changelog. It reads the bump from conventional commit messages (`fix:`, `feat:`, `feat!:`). Merging the PR creates the tag `vX.Y.Z`. This workflow needs a repository secret named `RELEASE_PLZ_TOKEN` that holds a personal access token with `contents: write` and `pull-requests: write`. GitHub does not start tag-triggered workflows from tags made by the built-in `GITHUB_TOKEN`, so a personal token is required.
-- `.github/workflows/release.yml` builds desktop artifacts for Linux and macOS (both arches), a Windows x86_64 zip, and the web bundle (on Linux). Pushing a tag such as `v0.1.0` publishes these files as a GitHub release. You can also run it manually from the Actions tab.
+- `.github/workflows/release.yml` builds desktop artifacts for Linux (x86_64 and aarch64) and Apple Silicon macOS, a Windows x86_64 zip, and the web bundle (on Linux). Pushing a tag such as `v0.1.0` publishes these files as a GitHub release. You can also run it manually from the Actions tab.
 - `.github/workflows/docker.yml` builds the desktop image from `Dockerfile` and pushes it to GitHub Container Registry (`ghcr.io/<owner>/wordlattice`). Tags such as `v0.1.0` push `0.1.0` and `0.1`. Run it manually from the Actions tab to push `latest`.
 - `.github/workflows/pages.yml` builds the web bundle on every push to `main` and on tags. It pushes the bundle to the `gh-pages` branch and deploys it with GitHub Pages. Set the repository Pages source to **GitHub Actions** in Settings → Pages.
 
-Nix builds run on the matching GitHub-hosted runner: `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15-intel`, and `macos-15`.
+Nix builds run on the matching GitHub-hosted runner: `ubuntu-24.04`, `ubuntu-24.04-arm`, and `macos-15`.
 
 ## Releasing
 
@@ -101,7 +100,7 @@ python3 -m http.server 8080 --directory dist   # serve the web bundle
 
 Open <http://localhost:8080> after serving the web bundle. Browsers do not run WebAssembly modules from `file://` URLs, so use the local server.
 
-The `wasm-bindgen` command-line version must match the version in `Cargo.lock`; the build script checks this and stops if they differ. The `x86_64-darwin` development shell does not include `wasm-bindgen`, because the 26.05 Darwin nixpkgs has an older version.
+The `wasm-bindgen` command-line version must match the version in `Cargo.lock`; the build script checks this and stops if they differ.
 
 ## Without Nix
 

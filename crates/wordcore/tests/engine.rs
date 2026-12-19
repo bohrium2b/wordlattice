@@ -2,15 +2,15 @@ use std::collections::HashMap;
 
 use wordcore::{
     book::{
-        cached_guess, cached_recommendations, score_played_guess, starter_ranking,
-        starter_rankings, starters, BookUniverse,
+        cached_guess, cached_recommendations, score_guess_skill, score_played_guess,
+        starter_ranking, starter_rankings, starters, BookUniverse,
     },
-    clues::{parse_masks, LetterClue, Presence},
+    clues::{full_mask, parse_masks, LetterClue, Presence},
     constraints::{Constraints, GuessFeedback},
     dictionary::{official_answers, official_guesses, parse_words},
     solver::{
         expected_guesses_after_group, filter_words, order_scores_by_lookahead, rank_guesses,
-        rank_guesses_with, score_guess, RankingJob, RankingMode,
+        rank_guesses_with, score_guess, RankingJob, RankingMode, LOOKAHEAD_WINDOW,
     },
     wordle::{score, Cell, Pattern},
 };
@@ -618,6 +618,473 @@ fn starter_rankings_are_sorted_by_expected_guesses_and_match_histograms() {
     assert!(rankings
         .windows(2)
         .all(|pair| pair[0].expected_guesses <= pair[1].expected_guesses));
+}
+
+#[test]
+fn letter_clue_helpers_toggle_cells_and_report_positions() {
+    let mut clue = LetterClue::new(b'R', 5);
+    assert_eq!(clue.letter, b'r');
+    assert_eq!(clue.allowed, full_mask(5));
+    assert_eq!(clue.presence, Presence::Required);
+    assert_eq!(clue.display_letter(), 'R');
+    assert_eq!(clue.allowed_positions(5), vec![0, 1, 2, 3, 4]);
+
+    clue.set_allowed(1, false);
+    clue.set_allowed(3, false);
+    assert!(!clue.is_allowed(1));
+    assert!(clue.is_allowed(0));
+    assert_eq!(clue.mask_string(5), "R_R_R");
+    assert_eq!(clue.allowed_positions(5), vec![0, 2, 4]);
+
+    clue.set_allowed(1, true);
+    assert_eq!(clue.allowed_positions(5), vec![0, 1, 2, 4]);
+    assert_eq!(full_mask(0), 0);
+    assert_eq!(full_mask(15), 0x7fff);
+    assert_eq!(full_mask(32), u32::MAX);
+}
+
+#[test]
+fn presence_bounds_and_labels_cover_every_variant() {
+    assert_eq!(Presence::Required.bounds(5), (1, 5));
+    assert_eq!(Presence::ExactlyOnce.bounds(5), (1, 1));
+    assert_eq!(Presence::Optional.bounds(5), (0, 5));
+    assert_eq!(Presence::Absent.bounds(5), (0, 0));
+
+    for presence in [
+        Presence::Required,
+        Presence::ExactlyOnce,
+        Presence::Optional,
+        Presence::Absent,
+    ] {
+        assert!(!presence.label().is_empty());
+        assert!(!presence.description().is_empty());
+    }
+    assert_eq!(Presence::Required.label(), "Must appear");
+    assert_eq!(Presence::Absent.label(), "Must not appear");
+}
+
+#[test]
+fn mask_parser_rejects_empty_oversized_and_blank_masks() {
+    assert!(LetterClue::from_mask("").is_err());
+    assert!(LetterClue::from_mask("_____").is_err());
+    assert!(LetterClue::from_mask(&"A".repeat(16)).is_err());
+    assert!(LetterClue::from_mask("1____").is_err());
+    assert!(LetterClue::from_mask("a_a__").unwrap().letter == b'a');
+
+    let max_len = LetterClue::from_mask(&format!("{}Z{}", "_".repeat(7), "_".repeat(7))).unwrap();
+    assert_eq!(max_len.allowed, 1 << 7);
+    assert_eq!(max_len.mask_string(15), "_______Z_______".to_owned());
+}
+
+#[test]
+fn mask_block_parser_accepts_empty_and_case_insensitive_duplicates() {
+    assert!(parse_masks("").unwrap().is_empty());
+    assert!(parse_masks("___\n\n_____").unwrap().is_empty());
+
+    let clues = parse_masks("R____\nr____").unwrap_err().to_string();
+    assert!(clues.contains("more than once"), "{clues}");
+
+    let clues = parse_masks("R____\r\nO_OOO\r\n").unwrap();
+    assert_eq!(clues.len(), 2);
+    assert_eq!(clues[0].mask_string(5), "R____");
+}
+
+#[test]
+fn constraints_reject_unsupported_word_lengths() {
+    for len in [0, 16] {
+        let constraints = Constraints::build(len, &[], &[]);
+        assert!(!constraints.is_possible(), "len {len}");
+        assert!(!constraints.issues().is_empty());
+        assert_eq!(constraints.len(), len);
+        assert_eq!(constraints.is_empty(), len == 0);
+        assert!(!constraints.matches("crane"));
+        assert!(filter_words(official_guesses(), &constraints).is_empty());
+    }
+    let ok = Constraints::build(5, &[], &[]);
+    assert!(ok.is_possible());
+    assert!(!ok.is_empty());
+}
+
+#[test]
+fn constraints_expose_rules_fixed_cells_and_reject_bad_words() {
+    let feedback = GuessFeedback::from_symbols("crane", "GGGXG").unwrap();
+    let constraints = Constraints::build(5, &[], &[feedback]);
+
+    assert!(constraints.is_possible(), "{:?}", constraints.issues());
+    assert_eq!(constraints.fixed_letter(0), Some(b'c'));
+    assert_eq!(constraints.fixed_letter(1), Some(b'r'));
+    assert_eq!(constraints.fixed_letter(2), Some(b'a'));
+    assert_eq!(constraints.fixed_letter(3), None);
+    assert_eq!(constraints.fixed_letter(4), Some(b'e'));
+    assert_eq!(constraints.fixed_letter(9), None);
+
+    // N was gray: it may not appear at all.
+    assert_eq!(constraints.rule(b'n').unwrap().max, 0);
+    let c = constraints.rule(b'c').unwrap();
+    assert_eq!(c.min, 1);
+    assert_eq!(c.allowed, full_mask(5));
+    assert!(constraints.rule(b'R').is_none());
+    assert!(constraints.rule(b'1').is_none());
+
+    assert!(constraints.matches("crate"));
+    assert!(!constraints.matches("crane"));
+    assert!(!constraints.matches("cratex"));
+    assert!(!constraints.matches("CRATE"));
+    assert!(!constraints.matches("cr4te"));
+    assert!(!constraints.matches("crat"));
+}
+
+#[test]
+fn constraints_report_invalid_clues_and_masked_allowed_bits() {
+    let invalid_letter = LetterClue {
+        letter: b'A',
+        allowed: 0b1_1111,
+        presence: Presence::Required,
+    };
+    let constraints = Constraints::build(5, &[invalid_letter], &[]);
+    assert!(!constraints.is_possible());
+
+    let extra_bits = LetterClue {
+        letter: b'z',
+        allowed: u32::MAX,
+        presence: Presence::Optional,
+    };
+    let constraints = Constraints::build(5, &[extra_bits], &[]);
+    assert!(constraints.is_possible());
+    assert_eq!(constraints.rule(b'z').unwrap().allowed, full_mask(5));
+    assert!(constraints.matches("crane"));
+}
+
+#[test]
+fn constraints_report_contradictory_presence_and_fixed_cells() {
+    let required = LetterClue {
+        letter: b'e',
+        allowed: full_mask(5),
+        presence: Presence::Required,
+    };
+    let absent = LetterClue {
+        letter: b'e',
+        allowed: full_mask(5),
+        presence: Presence::Absent,
+    };
+    let constraints = Constraints::build(5, &[required, absent], &[]);
+    let issues = constraints.issues().join("\n");
+    assert!(issues.contains('E'), "{issues}");
+    assert!(!constraints.is_possible());
+
+    let first = GuessFeedback::from_symbols("crane", "GXXXX").unwrap();
+    let second = GuessFeedback::from_symbols("slate", "XXXXX").unwrap();
+    let third = GuessFeedback::from_symbols("crate", "GXXXX").unwrap();
+    // "crane" fixes C in cell 1; "crate" also fixes C in cell 1, which is fine.
+    let constraints = Constraints::build(5, &[], &[first.clone(), second, third]);
+    assert!(constraints.is_possible(), "{:?}", constraints.issues());
+    assert_eq!(constraints.fixed_letter(0), Some(b'c'));
+
+    let conflict = GuessFeedback::from_symbols("crane", "GXXXX").unwrap();
+    let other = GuessFeedback::from_symbols("black", "GXXXX").unwrap();
+    let constraints = Constraints::build(5, &[], &[conflict, other]);
+    let issues = constraints.issues().join("\n");
+    assert!(issues.contains("fixed to both"), "{issues}");
+}
+
+#[test]
+fn constraints_report_feedback_shape_problems() {
+    let wrong_guess_len = GuessFeedback::new("crane", Pattern::from_symbols("GGGG").unwrap());
+    let constraints = Constraints::build(5, &[], &[wrong_guess_len]);
+    assert!(!constraints.is_possible());
+
+    let wrong_pattern_len = GuessFeedback::new("crane", Pattern::from_symbols("GGGGGG").unwrap());
+    let constraints = Constraints::build(5, &[], &[wrong_pattern_len]);
+    assert!(!constraints.is_possible());
+
+    let uppercase = GuessFeedback::new("CRANE", Pattern::from_symbols("GGGGG").unwrap());
+    let constraints = Constraints::build(5, &[], &[uppercase]);
+    assert!(!constraints.is_possible());
+}
+
+#[test]
+fn constraints_report_fixed_cells_that_are_not_allowed() {
+    let clue = LetterClue {
+        letter: b'c',
+        allowed: 0b1_1110,
+        presence: Presence::Optional,
+    };
+    let feedback = GuessFeedback::from_symbols("crane", "GXXXX").unwrap();
+    let constraints = Constraints::build(5, &[clue], &[feedback]);
+    let issues = constraints.issues().join("\n");
+    assert!(issues.contains("not allowed"), "{issues}");
+}
+
+#[test]
+fn guess_feedback_validation_reports_every_error() {
+    assert!(GuessFeedback::from_symbols("", "GGGGG").is_err());
+    assert!(GuessFeedback::from_symbols("CRANE", "GGGGG").is_err());
+    assert!(GuessFeedback::from_symbols("cr4ne", "GGGGG").is_err());
+    assert!(GuessFeedback::from_symbols("abcdefghijklmnop", "GGGGGGGGGGGGGGGG").is_err());
+    assert!(GuessFeedback::from_symbols("crane", "GGGG").is_err());
+    assert!(GuessFeedback::from_symbols("crane", "GGGGZ").is_err());
+}
+
+#[test]
+fn wordle_scoring_accepts_alternative_symbols_and_rejects_bad_words() {
+    let pattern = Pattern::from_symbols("g+y.x").unwrap();
+    assert_eq!(pattern.to_string(), "GGYXX");
+    assert_eq!(
+        Pattern::from_symbols("gyx").unwrap(),
+        Pattern::from_symbols("G?X").unwrap()
+    );
+    assert!(Pattern::from_symbols("").is_err());
+    assert!(Pattern::from_symbols(&"G".repeat(16)).is_err());
+
+    assert!(score("", "").is_err());
+    assert!(score("crane", "").is_err());
+    assert!(score(&"a".repeat(16), &"b".repeat(16)).is_err());
+    assert!(score("crane", "cr4ne").is_err());
+}
+
+#[test]
+fn patterns_round_trip_through_cells_and_support_set() {
+    let cells = [Cell::Green, Cell::Yellow, Cell::Gray, Cell::Green];
+    let mut pattern = Pattern::from_cells(&cells).unwrap();
+    assert_eq!(pattern.cells(), cells);
+    assert_eq!(pattern.to_string(), "GYXG");
+    assert_eq!(Pattern::from_symbols("GYXG").unwrap(), pattern);
+
+    pattern.set(0, Cell::Gray);
+    pattern.set(2, Cell::Yellow);
+    assert_eq!(pattern.to_string(), "XYYG");
+    assert!(!pattern.is_empty());
+    assert_eq!(pattern.len(), 4);
+
+    let from_symbols = Pattern::from_symbols("GYXG").unwrap();
+    assert_eq!(from_symbols.code(), from_symbols.cells().iter().enumerate().map(|(i, c)| *c as u32 * 3u32.pow(i as u32)).sum::<u32>());
+    assert!(Pattern::from_cells(&[]).is_err());
+    assert!(Pattern::from_cells(&[Cell::Gray; 16]).is_err());
+    assert_eq!(Cell::from_digit(0), Cell::Gray);
+    assert_eq!(Cell::from_digit(1), Cell::Yellow);
+    assert_eq!(Cell::from_digit(2), Cell::Green);
+    assert_eq!(Cell::from_digit(9), Cell::Gray);
+}
+
+#[test]
+fn score_guess_rejects_empty_mismatched_and_invalid_inputs() {
+    let empty: Vec<String> = Vec::new();
+    assert!(score_guess("crane", &empty).is_none());
+    assert!(score_guess("crane", &strings(&["crate", "to"])).is_none());
+    assert!(score_guess("crates", &strings(&["crane"])).is_none());
+    assert!(score_guess("CRANE", &strings(&["crane"])).is_none());
+    assert!(score_guess("cr4ne", &strings(&["crane"])).is_none());
+    assert!(score_guess(&"a".repeat(16), &strings(&["crane"])).is_none());
+    assert!(score_guess("crane", &strings(&["crane", "CRATE"])).is_none());
+    assert!(score_guess("crane", &strings(&["crane", "cr4te"])).is_none());
+}
+
+#[test]
+fn ranking_handles_zero_limit_and_step_zero() {
+    let answers = strings(&["crane", "slate", "trace"]);
+    let guesses = strings(&["crane", "slate", "trace", "adieu"]);
+    assert!(rank_guesses(&answers, &guesses, 0).is_empty());
+    assert!(rank_guesses_with(&answers, &guesses, 0, RankingMode::Lookahead).is_empty());
+
+    let mut job = RankingJob::new(&answers, &guesses, 2);
+    assert_eq!(job.total_guesses(), 4);
+    assert!(job.results().is_empty());
+    job.step(0);
+    assert_eq!(job.processed_guesses(), 1);
+    assert_eq!(job.results().len(), 1);
+    job.step(1);
+    assert_eq!(job.processed_guesses(), 2);
+    let results = job.finish();
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn ranking_job_filters_invalid_and_duplicate_guesses() {
+    let answers = strings(&["crane", "slate"]);
+    let guesses = strings(&["crane", "crane", "CRANE", "crates", "cr4ne", "slate"]);
+    let job = RankingJob::new(&answers, &guesses, 5);
+    assert_eq!(job.total_guesses(), 2);
+    let results = job.finish();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|score| score.guess == "crane" || score.guess == "slate"));
+}
+
+#[test]
+fn ranking_job_with_no_answers_finishes_immediately() {
+    let answers = strings(&["crane"]);
+    let guesses = strings(&["crane", "slate"]);
+    let mut job = RankingJob::new(&answers, &guesses, 5);
+    job.step(1);
+    assert_eq!(job.processed_guesses(), 1);
+    assert_eq!(job.finish().len(), 2);
+
+    let empty: Vec<String> = Vec::new();
+    let mut job = RankingJob::new(&empty, &guesses, 5);
+    assert!(job.is_done());
+    job.step(10);
+    assert!(job.is_done());
+}
+
+#[test]
+fn lookahead_handles_empty_answers_and_limits_beyond_window() {
+    let empty: Vec<String> = Vec::new();
+    let words = strings(&["crane", "slate"]);
+    assert!(order_scores_by_lookahead(&empty, Vec::new()).is_empty());
+    assert!(order_scores_by_lookahead(&words, Vec::new()).is_empty());
+    assert!(rank_guesses_with(&empty, &words, 5, RankingMode::Lookahead).is_empty());
+
+    let answers = strings(&["crane", "slate", "trace"]);
+    let guesses = strings(&["crane", "slate", "trace", "adieu"]);
+    let many = rank_guesses_with(
+        &answers,
+        &guesses,
+        LOOKAHEAD_WINDOW + 10,
+        RankingMode::Lookahead,
+    );
+    assert_eq!(many.len(), guesses.len());
+    let ordered = order_scores_by_lookahead(
+        &answers,
+        rank_guesses(&answers, &guesses, guesses.len()),
+    );
+    assert_eq!(ordered, many);
+
+    assert_eq!(expected_guesses_after_group(score("crane", "crane").unwrap(), 0), 0.0);
+}
+
+#[test]
+fn solver_supports_word_lengths_from_three_to_fifteen() {
+    // Three-letter words take the small-pattern path.
+    let answers = strings(&["cat", "bat", "cot", "dog"]);
+    let guesses = strings(&["cat", "bat", "dog", "zzz"]);
+    let ranked = rank_guesses_with(&answers, &guesses, 4, RankingMode::Lookahead);
+    assert_eq!(ranked.len(), 4);
+    assert_eq!(ranked[0].guess, "bat");
+    assert!(ranked.iter().all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 4));
+
+    // Six- and seven-letter words take the vector-count path.
+    for (answers, guesses) in [
+        (strings(&["cranky", "crates", "crayon"]), strings(&["cranky", "crates", "crayon"])),
+        (strings(&["crankyy", "cratesy", "crayony"]), strings(&["crankyy", "cratesy", "crayony"])),
+    ] {
+        let len = answers[0].len();
+        let ranked = rank_guesses_with(&answers, &guesses, 3, RankingMode::Lookahead);
+        assert_eq!(ranked.len(), 3);
+        assert!(ranked.iter().all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 3));
+        assert_eq!(score_guess(&guesses[0], &answers).unwrap().buckets.len(), 3);
+        let _ = len;
+    }
+
+    // Eight-letter words take the hash-map greedy path; fifteen-letter words
+    // also take the hash-map path in lookahead.
+    for answers in [
+        strings(&["aardvark", "aardwolf", "abacuses", "abattoir"]),
+        strings(&[
+            "abcdefghijklmno",
+            "abcdefghijklmnp",
+            "abcdefghijklmnq",
+            "abcdefghijklmnr",
+        ]),
+    ] {
+        let guesses = answers.clone();
+        let len = answers[0].len();
+        let scored = score_guess(&guesses[0], &answers).unwrap();
+        assert_eq!(scored.buckets.iter().map(|(_, c)| c).sum::<usize>(), 4);
+        let ranked = rank_guesses_with(&answers, &guesses, 4, RankingMode::Lookahead);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0].guess, guesses[0]);
+        assert!(ranked
+            .iter()
+            .all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 4));
+        let constraints = Constraints::build(len, &[], &[]);
+        assert_eq!(filter_words(&answers, &constraints).len(), 4);
+    }
+}
+
+#[test]
+fn ranking_ignores_answers_of_the_wrong_length() {
+    let answers = strings(&["crane", "to", "slate"]);
+    let guesses = strings(&["crane", "slate"]);
+    let ranked = rank_guesses(&answers, &guesses, 2);
+    assert_eq!(ranked.len(), 2);
+    assert!(ranked
+        .iter()
+        .all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 2));
+    let lookahead = rank_guesses_with(&answers, &guesses, 2, RankingMode::Lookahead);
+    assert_eq!(lookahead.len(), 2);
+}
+
+#[test]
+fn wordlebot_skill_helper_handles_best_weak_zero_info_and_bad_input() {
+    let candidates = strings(&["crane", "slate"]);
+    let green = score("crane", "crane").unwrap();
+    let split = score("crane", "slate").unwrap();
+    assert_eq!(score_guess_skill("crane", green, &candidates, "crane"), Some(99));
+    assert_eq!(score_guess_skill("crane", split, &candidates, "crane"), Some(99));
+
+    let zero_info_pattern = score("slate", "crane").unwrap();
+    let skill = score_guess_skill("slate", zero_info_pattern, &candidates, "crane");
+    assert!(skill.is_some());
+
+    let bad_pattern = Pattern::from_symbols("GGGXX").unwrap();
+    assert_eq!(score_guess_skill("crane", bad_pattern, &candidates, "crane"), None);
+    assert_eq!(score_guess_skill("crane", green, &candidates, "nope!"), None);
+
+    let single = strings(&["crane"]);
+    let no_info = score("audio", "crane").unwrap();
+    assert_eq!(score_guess_skill("audio", no_info, &single, "crane"), Some(0));
+}
+
+#[test]
+fn wordlebot_skill_helper_agrees_with_played_guess_scoring() {
+    let candidates = official_answers().to_vec();
+    let played = score_guess("crane", &candidates).unwrap();
+    let largest = played
+        .buckets
+        .iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(pattern, _)| *pattern)
+        .unwrap();
+    let best = cached_guess(BookUniverse::Answers, "crane", &[]).unwrap();
+    let full = score_played_guess("crane", &[], "crane", largest).unwrap();
+    assert_eq!(score_guess_skill("crane", largest, &candidates, best), Some(full.skill));
+    assert_eq!(full.skill, 99);
+}
+
+#[test]
+fn opening_book_lookup_is_case_insensitive_and_respects_limits() {
+    let pattern = score("crane", "slate").unwrap();
+    let history = [("CRANE", pattern)];
+    assert_eq!(
+        cached_guess(BookUniverse::Answers, "CRANE", &history),
+        cached_guess(BookUniverse::Answers, "crane", &[("crane", pattern)])
+    );
+    assert!(cached_recommendations(BookUniverse::Answers, "crane", &history, 0).is_empty());
+    let one = cached_recommendations(BookUniverse::Answers, "crane", &history, 1);
+    assert_eq!(one.len(), 1);
+    let many = cached_recommendations(BookUniverse::Answers, "crane", &history, 99);
+    assert_eq!(many.len(), 2);
+    assert_eq!(one[0], many[0]);
+    assert_eq!(cached_guess(BookUniverse::Answers, "crane", &[]), Some("crane"));
+
+    assert_eq!(starter_ranking("CRANE"), starter_ranking("crane"));
+    assert!(starter_ranking("crane").is_some());
+    assert!(starter_ranking("zzzzz").is_none());
+}
+
+#[test]
+fn score_played_guess_rejects_bad_shapes_and_unknown_patterns() {
+    let pattern = score("crane", "slate").unwrap();
+    assert!(score_played_guess("crane", &[], "crane", Pattern::from_symbols("GGGG").unwrap()).is_none());
+    assert!(score_played_guess("crane", &[], "cr4ne", pattern).is_none());
+    assert!(score_played_guess("crane", &[], "crane", Pattern::from_symbols("GGGGY").unwrap()).is_none());
+    assert!(score_played_guess(
+        "crane",
+        &[("crane", Pattern::from_symbols("GGGG").unwrap())],
+        "crane",
+        score("crane", "crane").unwrap()
+    )
+    .is_none());
+    assert!(score_played_guess("crane", &[], "crane", score("crane", "crane").unwrap()).is_some());
 }
 
 #[test]
