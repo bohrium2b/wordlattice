@@ -1,0 +1,13 @@
+.git
+.github
+.claude
+.cloud-attachments
+.freebuff
+.impeccable
+.opencode
+.direnv
+target
+dist
+result
+result-*
+.DS_Store

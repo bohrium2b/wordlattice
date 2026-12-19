@@ -55,6 +55,9 @@
             overlays = [ (import rust-overlay) ];
           };
 
+          # Read the version from Cargo.toml so release-plz only bumps one place.
+          appVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
           wasmBindgen = pkgs.wasm-bindgen-cli;
@@ -93,7 +96,7 @@
             commonArgs
             // {
               pname = "wordlattice";
-              version = "0.1.0";
+              version = appVersion;
               inherit cargoArtifacts;
               doCheck = false;
               cargoBuildExtraArgs = "-p wordapp --bin wordlattice";
@@ -119,7 +122,7 @@
                       <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
                       <key>CFBundleName</key><string>Word Lattice</string>
                       <key>CFBundlePackageType</key><string>APPL</string>
-                      <key>CFBundleShortVersionString</key><string>0.1.0</string>
+                      <key>CFBundleShortVersionString</key><string>${appVersion}</string>
                       <key>CFBundleVersion</key><string>1</string>
                       <key>LSMinimumSystemVersion</key><string>11.0</string>
                       <key>NSHighResolutionCapable</key><true/>
@@ -155,7 +158,7 @@
             commonArgs
             // {
               pname = "wordlattice-web";
-              version = "0.1.0";
+              version = appVersion;
               cargoArtifacts = webDeps;
               doCheck = false;
               doNotPostBuildInstallCargoBinaries = true;

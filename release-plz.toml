@@ -1,0 +1,31 @@
+# Release-plz configuration: https://release-plz.dev/docs/config
+#
+# The workspace is not published to crates.io. Versions are tracked with git
+# tags. Release-plz opens a release PR on main that bumps the version in
+# Cargo.toml and Cargo.lock. When you merge it, release-plz creates the tag
+# vX.Y.Z, and that tag starts release.yml, docker.yml, and pages.yml.
+
+[workspace]
+git_only = true
+publish = false
+semver_check = false
+release_always = false
+git_tag_enable = false
+# The GitHub release is created by release.yml, which also uploads the build
+# artifacts. release-plz only creates the tag.
+git_release_enable = false
+
+# wordcore is a workspace library. It shares the workspace version with wordapp,
+# so release-plz does not manage it separately.
+[[package]]
+name = "wordcore"
+release = false
+
+[[package]]
+name = "wordapp"
+release = true
+version_group = "wordlattice"
+changelog_include = ["wordcore"]
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = false
