@@ -7,15 +7,15 @@ use eframe::egui::{
     Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
 };
 use wordcore::book::{
-    cached_guess, cached_recommendations, score_played_guess, starter_rankings, starters,
-    BookUniverse, WordleBotScore,
+    cached_guess, cached_recommendations, score_guess_skill, starter_rankings, starters,
+    BookUniverse,
 };
 use wordcore::clues::{full_mask, parse_masks, LetterClue, Presence};
 use wordcore::constraints::{Constraints, GuessFeedback};
 use wordcore::dictionary::{official_answers, official_guesses, parse_words};
 use wordcore::solver::{
-    expected_guesses_after_group, filter_words, order_scores_by_lookahead, score_guess, GuessScore,
-    RankingJob, LOOKAHEAD_WINDOW,
+    expected_guesses_after_group, filter_words, order_scores_by_lookahead, rank_guesses,
+    score_guess, GuessScore, RankingJob, LOOKAHEAD_WINDOW,
 };
 use wordcore::wordle::{Cell, Pattern};
 
@@ -29,7 +29,7 @@ use crate::theme::{
 use crate::widgets::{
     brand_mark, button, card, clue_cell, divider, expected_guesses_bar, feedback_tile, fixed_mask,
     lattice_panel, lattice_tiles, luck_bar, mini_tiles, page_grid_shape, panel_button,
-    panel_mini_tiles, panel_progress_bar, pattern_row, score_bar, ButtonKind,
+    panel_mini_tiles, panel_progress_bar, pattern_row, skill_bar, ButtonKind,
 };
 
 const SAVE_KEY: &str = "wordlattice.puzzle.v1";
@@ -148,7 +148,7 @@ pub struct WordApp {
     expanded_guess: Option<String>,
     info_open: Option<String>,
     info_anchor: Option<Rect>,
-    last_guess_score: Option<WordleBotScore>,
+    row_scores: Vec<RowScore>,
     toast: Option<Toast>,
 
     revision: u64,
@@ -217,7 +217,7 @@ impl WordApp {
             expanded_guess: None,
             info_open: None,
             info_anchor: None,
-            last_guess_score: None,
+            row_scores: Vec::new(),
             toast: None,
             revision: 1,
             universe_revision: 1,
@@ -435,7 +435,7 @@ impl WordApp {
                 fixed_mask(|position| constraints.fixed_letter(position), self.data.len);
             self.derived_revision = self.revision;
             self.expanded_guess = None;
-            self.last_guess_score = self.compute_wordlebot_score();
+            self.row_scores = self.compute_row_scores();
             self.start_ranking();
             ctx.request_repaint();
         }
@@ -534,41 +534,37 @@ impl WordApp {
         }
     }
 
-    fn compute_wordlebot_score(&self) -> Option<WordleBotScore> {
-        if self.data.len != 5
-            || self.data.dictionary != DictionaryChoice::Answers
-            || !self.data.clues.is_empty()
-        {
-            return None;
-        }
-        let feedbacks = self.data.guesses_for_constraints();
-        let last = feedbacks.last()?;
-        let starter = feedbacks.first()?.guess.clone();
-        if !starters(BookUniverse::Answers).contains(&starter.as_str()) {
-            return None;
-        }
-        let before: Vec<(&str, Pattern)> = feedbacks[..feedbacks.len() - 1]
-            .iter()
-            .map(|feedback| (feedback.guess.as_str(), feedback.pattern))
-            .collect();
-        cached_guess(BookUniverse::Answers, starter.as_str(), &before)?;
-        score_played_guess(starter.as_str(), &before, &last.guess, last.pattern)
-    }
-
-    /// Luck for each played guess row, scored against the current word list.
-    fn row_lucks(&self) -> Vec<Option<u8>> {
+    /// Luck and skill for each played guess row, scored against the current word list.
+    fn compute_row_scores(&self) -> Vec<RowScore> {
         let len = self.data.len;
         let source = self.answer_source();
-        let mut lucks = Vec::with_capacity(self.feedback_rows.len());
+        let feedbacks: Vec<Option<GuessFeedback>> = self
+            .feedback_rows
+            .iter()
+            .map(FeedbackRow::to_feedback)
+            .collect();
+        let official_mode = len == 5
+            && self.data.dictionary == DictionaryChoice::Answers
+            && self.data.clues.is_empty();
+        let official_starter = if official_mode {
+            feedbacks
+                .iter()
+                .find_map(|feedback| feedback.as_ref())
+                .map(|feedback| feedback.guess.clone())
+                .filter(|starter| starters(BookUniverse::Answers).contains(&starter.as_str()))
+        } else {
+            None
+        };
+        let mut scores = Vec::with_capacity(self.feedback_rows.len());
         for index in 0..self.feedback_rows.len() {
             let row = &self.feedback_rows[index];
-            let Some(feedback) = row.to_feedback() else {
-                lucks.push(None);
+            let Some(feedback) = feedbacks[index].as_ref() else {
+                scores.push(RowScore::default());
                 continue;
             };
-            let history: Vec<GuessFeedback> = self.feedback_rows[..index]
+            let history: Vec<GuessFeedback> = feedbacks[..index]
                 .iter()
-                .filter_map(FeedbackRow::to_feedback)
+                .filter_map(|earlier| earlier.clone())
                 .collect();
             let constraints = Constraints::build(len, &[], &history);
             let candidates: Vec<String> = source
@@ -576,9 +572,19 @@ impl WordApp {
                 .filter(|word| constraints.matches(word))
                 .cloned()
                 .collect();
-            lucks.push(guess_luck(&row.guess, feedback.pattern, &candidates));
+            let luck = guess_luck(&row.guess, feedback.pattern, &candidates);
+            let skill = row_skill(
+                &row.guess,
+                feedback.pattern,
+                &candidates,
+                index,
+                official_mode,
+                official_starter.as_deref(),
+                &feedbacks[..index],
+            );
+            scores.push(RowScore { luck, skill });
         }
-        lucks
+        scores
     }
 
     fn cached_next_guess_scores(&self) -> (Vec<GuessScore>, bool, Option<String>) {
@@ -1313,15 +1319,16 @@ impl WordApp {
 
         let mut any_changed = false;
         let mut remove_index = None;
-        let lucks = self.row_lucks();
+        let scores = self.row_scores.clone();
         let spacing = 4.0;
         let row_inner = (ui.available_width() - 20.0).max(120.0);
-        let luck_reserve = if lucks.iter().any(|luck| luck.is_some()) {
-            40.0
-        } else {
-            0.0
-        };
-        let fixed = 18.0 + 30.0 + spacing * 4.0 + luck_reserve;
+        let max_meters = scores
+            .iter()
+            .map(|score| score.luck.is_some() as usize + score.skill.is_some() as usize)
+            .max()
+            .unwrap_or(0);
+        let meter_reserve = max_meters as f32 * (34.0 + spacing);
+        let fixed = 18.0 + 30.0 + spacing * 4.0 + meter_reserve;
         let gaps = spacing * len.saturating_sub(1) as f32;
         let tile_size = ((row_inner - fixed - gaps) / len as f32)
             .clamp(16.0, 44.0)
@@ -1394,8 +1401,13 @@ impl WordApp {
                             if icon_button(ui, p, Icon::X, "Remove this guess").clicked() {
                                 remove_index = Some(index);
                             }
-                            if let Some(Some(luck)) = lucks.get(index) {
-                                luck_bar(ui, p, *luck, tile_size);
+                            if let Some(score) = scores.get(index).copied() {
+                                if let Some(luck) = score.luck {
+                                    luck_bar(ui, p, luck, tile_size);
+                                }
+                                if let Some(skill) = score.skill {
+                                    skill_bar(ui, p, skill, tile_size);
+                                }
                             }
                         });
                     });
@@ -1439,16 +1451,12 @@ impl WordApp {
 
             if self.candidates.len() == 1 {
                 self.single_candidate_view(ui, p);
-                ui.add_space(14.0);
-                self.last_guess_score_view(ui, p);
                 return;
             }
 
             // Ranked next guesses always lead the panel; the word list follows below.
             self.ranked_guesses_view(ui, p);
             ui.add_space(14.0);
-            self.last_guess_score_view(ui, p);
-            ui.add_space(4.0);
             divider(ui, p);
             ui.add_space(10.0);
             ui.label(
@@ -1873,50 +1881,6 @@ impl WordApp {
             ctx.copy_text(word.to_ascii_uppercase());
             self.notify(&ctx, format!("Copied {}", word.to_ascii_uppercase()));
         }
-    }
-
-    fn last_guess_score_view(&self, ui: &mut Ui, p: &Palette) {
-        let Some(score) = &self.last_guess_score else {
-            return;
-        };
-        let Some(last_guess) = self
-            .data
-            .guesses_for_constraints()
-            .last()
-            .map(|feedback| feedback.guess.clone())
-        else {
-            return;
-        };
-        let show_skill = last_guess != score.best_guess;
-        Frame::new()
-            .fill(p.surface_alt)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(12)
-            .inner_margin(Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    if show_skill {
-                        score_bar(
-                            ui,
-                            p,
-                            "Skill",
-                            score.skill,
-                            p.accent,
-                            "How close this guess is to the best guess. Higher is better.",
-                        );
-                    }
-                    score_bar(
-                        ui,
-                        p,
-                        "Luck",
-                        score.luck,
-                        p.yellow_fill,
-                        "How much information this guess gave compared with the average. 50 is average.",
-                    );
-                });
-            });
-        ui.add_space(10.0);
     }
 
     fn ranked_guesses_view(&mut self, ui: &mut Ui, p: &Palette) {
@@ -2393,6 +2357,54 @@ impl WordApp {
                 }
             });
     }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct RowScore {
+    luck: Option<u8>,
+    skill: Option<u8>,
+}
+
+/// Skill of a played guess when it differs from the best guess for that state.
+fn row_skill(
+    guess: &str,
+    pattern: Pattern,
+    candidates: &[String],
+    index: usize,
+    official_mode: bool,
+    official_starter: Option<&str>,
+    earlier: &[Option<GuessFeedback>],
+) -> Option<u8> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let known_best: Option<String> = if index == 0 && official_mode {
+        starter_rankings()
+            .first()
+            .map(|ranking| ranking.starter.to_owned())
+    } else if official_mode {
+        let starter = official_starter?;
+        let before: Vec<(&str, Pattern)> = earlier
+            .iter()
+            .filter_map(|feedback| feedback.as_ref())
+            .map(|feedback| (feedback.guess.as_str(), feedback.pattern))
+            .collect();
+        cached_guess(BookUniverse::Answers, starter, &before).map(str::to_owned)
+    } else {
+        None
+    };
+    let best_guess = match known_best {
+        Some(best) => best,
+        None if candidates.len() <= 400 => rank_guesses(candidates, candidates, 1)
+            .into_iter()
+            .next()
+            .map(|score| score.guess)?,
+        None => return None,
+    };
+    if guess == best_guess {
+        return None;
+    }
+    score_guess_skill(guess, pattern, candidates, &best_guess)
 }
 
 /// Luck of a played guess: 50 is the expected amount of information, above 50 is luckier.

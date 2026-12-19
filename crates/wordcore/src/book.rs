@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::dictionary::{official_answers, official_guesses};
-use crate::solver::{rank_guesses, score_guess};
+use crate::solver::{rank_guesses, score_guess, GuessScore};
 use crate::wordle::{score, Pattern};
 
 const BOOK_DATA: &str = include_str!(concat!(env!("OUT_DIR"), "/opening_book.tsv"));
@@ -272,6 +272,55 @@ pub struct WordleBotScore {
     pub best_guess: String,
 }
 
+fn skill_from_scores(
+    played: &GuessScore,
+    candidates_before: usize,
+    best_expected_guesses: f64,
+) -> u8 {
+    let worst_expected_guesses =
+        1.0 + crate::ranking::expected_after_entropy((candidates_before as f64).log2());
+    let zero_info = played.buckets.len() == 1 && !pattern_is_solved(played.buckets[0].0);
+    if zero_info {
+        0
+    } else {
+        let range = worst_expected_guesses - best_expected_guesses;
+        let raw = if range <= 1e-9 {
+            if played.expected_guesses <= best_expected_guesses + 1e-9 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (worst_expected_guesses - played.expected_guesses) / range
+        };
+        (raw.clamp(0.0, 1.0) * 99.0).round() as u8
+    }
+}
+
+/// Skill (0..99) of a played guess against `candidates` compared with `best_guess`.
+pub fn score_guess_skill(
+    guess: &str,
+    pattern: Pattern,
+    candidates: &[String],
+    best_guess: &str,
+) -> Option<u8> {
+    let played = score_guess(guess, candidates)?;
+    let remaining = played
+        .buckets
+        .iter()
+        .find(|(bucket_pattern, _)| *bucket_pattern == pattern)
+        .map(|(_, count)| *count)?;
+    if remaining == 0 {
+        return None;
+    }
+    let best = score_guess(best_guess, candidates)?;
+    Some(skill_from_scores(
+        &played,
+        candidates.len(),
+        best.expected_guesses,
+    ))
+}
+
 /// Score a played guess with uniform official answers and the cached answer tree.
 ///
 /// `history_before` contains every guess played before `guess`, including the
@@ -330,22 +379,7 @@ pub fn score_played_guess(
     let candidates_before = candidates.len();
     let worst_expected_guesses =
         1.0 + crate::ranking::expected_after_entropy((candidates_before as f64).log2());
-    let zero_info = played.buckets.len() == 1 && !pattern_is_solved(played.buckets[0].0);
-    let skill = if zero_info {
-        0
-    } else {
-        let range = worst_expected_guesses - best_expected_guesses;
-        let raw = if range <= 1e-9 {
-            if played.expected_guesses <= best_expected_guesses + 1e-9 {
-                1.0
-            } else {
-                0.0
-            }
-        } else {
-            (worst_expected_guesses - played.expected_guesses) / range
-        };
-        (raw.clamp(0.0, 1.0) * 99.0).round() as u8
-    };
+    let skill = skill_from_scores(&played, candidates_before, best_expected_guesses);
 
     let n_f = candidates_before as f64;
     let info_for_count = |count: usize| (n_f / count as f64).log2();

@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use wordcore::wordle::Cell;
 
-use crate::theme::{medium, mono, mono_bold, semibold, Palette};
+use crate::theme::{medium, mono_bold, semibold, Palette};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -446,41 +446,6 @@ pub fn expected_guesses_bar(
     response.on_hover_text(format!("{value:.2} expected guesses (scale 0–{max:.0})"))
 }
 
-/// A small labelled bar for a 0..99 score.
-pub fn score_bar(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    value: u8,
-    color: Color32,
-    tooltip: &str,
-) -> Response {
-    let response = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new(label).font(medium(11.5)).color(p.muted));
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 5.0), Sense::hover());
-            let painter = ui.painter_at(rect);
-            let corner = CornerRadius::same(3);
-            painter.rect_filled(rect, corner, p.surface_strong);
-            let fraction = (value as f32 / 99.0).clamp(0.0, 1.0);
-            if fraction > 0.0 {
-                let filled = Rect::from_min_size(
-                    rect.min,
-                    Vec2::new(rect.width() * fraction, rect.height()),
-                );
-                painter.rect_filled(filled, corner, color);
-            }
-            ui.label(
-                RichText::new(value.to_string())
-                    .font(mono(11.5))
-                    .color(p.text),
-            );
-        })
-        .response;
-    response.on_hover_text(tooltip)
-}
-
 pub fn progress_bar(ui: &mut Ui, p: &Palette, fraction: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -706,8 +671,14 @@ pub fn panel_progress_bar(ui: &mut Ui, p: &Palette, fraction: f32) {
     }
 }
 
-/// A vertical luck bar for one played guess. The bar fills from the bottom as luck rises.
-pub fn luck_bar(ui: &mut Ui, p: &Palette, luck: u8, height: f32) -> Response {
+fn vertical_meter(
+    ui: &mut Ui,
+    p: &Palette,
+    value: u8,
+    height: f32,
+    color: Color32,
+    tooltip: String,
+) -> Response {
     let width = 34.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -715,24 +686,47 @@ pub fn luck_bar(ui: &mut Ui, p: &Palette, luck: u8, height: f32) -> Response {
     let bar_rect = Rect::from_min_size(rect.min, Vec2::new(bar_width, height));
     let corner = CornerRadius::same(3);
     painter.rect_filled(bar_rect, corner, p.surface_strong);
-    let fraction = (luck as f32 / 99.0).clamp(0.0, 1.0);
+    let fraction = (value as f32 / 99.0).clamp(0.0, 1.0);
     if fraction > 0.0 {
         let filled_height = (height * fraction).max(2.0);
         let filled = Rect::from_min_size(
             Pos2::new(bar_rect.left(), bar_rect.bottom() - filled_height),
             Vec2::new(bar_width, filled_height),
         );
-        let color = if luck >= 50 { p.accent } else { p.yellow_fill };
         painter.rect_filled(filled, corner, color);
     }
     painter.text(
         Pos2::new(rect.left() + bar_width + 5.0, rect.center().y),
         Align2::LEFT_CENTER,
-        luck.to_string(),
+        value.to_string(),
         crate::theme::mono(11.0),
         p.muted,
     );
-    response.on_hover_text(format!(
-        "Luck {luck}: how much information this guess gave compared with the average. 50 is average; higher is luckier."
-    ))
+    response.on_hover_text(tooltip)
+}
+
+/// A vertical yellow luck bar for one played guess. The bar fills from the bottom as luck rises.
+pub fn luck_bar(ui: &mut Ui, p: &Palette, luck: u8, height: f32) -> Response {
+    vertical_meter(
+        ui,
+        p,
+        luck,
+        height,
+        p.yellow_fill,
+        format!(
+            "Luck {luck}: how much information this guess gave compared with the average. 50 is average; higher is luckier."
+        ),
+    )
+}
+
+/// A vertical blue skill bar for a played guess that was not the best guess.
+pub fn skill_bar(ui: &mut Ui, p: &Palette, skill: u8, height: f32) -> Response {
+    vertical_meter(
+        ui,
+        p,
+        skill,
+        height,
+        p.blue_fill,
+        format!("Skill {skill}: how close this guess is to the best guess. Higher is better."),
+    )
 }
