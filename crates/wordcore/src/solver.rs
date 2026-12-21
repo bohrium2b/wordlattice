@@ -16,7 +16,7 @@ pub enum RankingMode {
     /// Fast one-ply entropy ranking with candidate-answer tie-breaking.
     #[default]
     Greedy,
-    /// Cheap one-step lookahead over the top greedy guesses.
+    /// Two-step expected-guess lookahead over the top greedy guesses.
     Lookahead,
 }
 
@@ -107,6 +107,144 @@ fn score_validated(guess: &str, answers: &[String]) -> Option<GuessScore> {
     })
 }
 
+/// Score one guess with per-answer weights (likely-answer mode).
+///
+/// `weights` must align with `answers` and sum to a positive value. The score
+/// uses weighted entropy, and expected guesses reward a guess that is itself a
+/// likely answer: `p(guess) + (1 - p(guess)) * (1 + expected_after(gain))`.
+pub fn score_guess_weighted(
+    guess: &str,
+    answers: &[String],
+    weights: &[f64],
+) -> Option<GuessScore> {
+    let first = answers.first()?;
+    let len = first.len();
+    if weights.len() != answers.len()
+        || guess.len() != len
+        || validate_word(guess).is_err()
+        || answers.iter().any(|answer| {
+            answer.len() != len || !answer.bytes().all(|byte| byte.is_ascii_lowercase())
+        })
+    {
+        return None;
+    }
+    weighted_score_validated(guess, answers, weights)
+}
+
+fn weighted_score_validated(
+    guess: &str,
+    answers: &[String],
+    weights: &[f64],
+) -> Option<GuessScore> {
+    let len = answers.first()?.len();
+    let summary = ranking::weighted_summary(guess, answers, weights)?;
+    let green_code = 3u32.pow(len as u32) - 1;
+    let expected_guesses = 1.0
+        + summary
+            .buckets
+            .iter()
+            .zip(summary.bucket_probabilities.iter())
+            .map(|(&(code, count), &probability)| {
+                if code == green_code {
+                    0.0
+                } else {
+                    probability * ranking::expected_after_entropy((count as f64).log2())
+                }
+            })
+            .sum::<f64>();
+    let buckets: Vec<(Pattern, usize)> = summary
+        .buckets
+        .into_iter()
+        .map(|(code, count)| (Pattern::from_code(code, len), count))
+        .collect();
+    Some(GuessScore {
+        guess: guess.to_owned(),
+        entropy_bits: summary.entropy_bits,
+        expected_guesses,
+        expected_remaining: summary.expected_remaining,
+        worst_case: summary.worst_case,
+        buckets,
+    })
+}
+
+/// What a ranked guess does, in the spirit of WordleBot and wordle-analyzer.
+///
+/// wordle-analyzer focuses on likely answers first, plays an answer when it is
+/// close to the best probe, and always plays one of the last two candidates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GuessStrategy {
+    /// Only one answer is left, so play it.
+    PlayOnlyAnswer,
+    /// Two answers are left, so play one of them instead of a probe.
+    PlayPair,
+    /// The guess is a likely remaining answer.
+    PlayLikelyAnswer,
+    /// The guess is a remaining answer, but not a likely one.
+    PlayPossibleAnswer,
+    /// The guess is not a remaining answer; it only splits the candidates.
+    Probe,
+}
+
+impl GuessStrategy {
+    /// Short label for a chip in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlayOnlyAnswer => "Only answer",
+            Self::PlayPair => "50/50 play",
+            Self::PlayLikelyAnswer => "Likely answer",
+            Self::PlayPossibleAnswer => "Possible answer",
+            Self::Probe => "Probe",
+        }
+    }
+
+    /// One-sentence reason for the label.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::PlayOnlyAnswer => "One word fits every clue. Play it to solve.",
+            Self::PlayPair => "Two words fit. Play one of them; a probe cannot do better.",
+            Self::PlayLikelyAnswer => "A likely answer that also splits the remaining words well.",
+            Self::PlayPossibleAnswer => {
+                "Still possible, but rare. It separates the remaining words."
+            }
+            Self::Probe => "Not a remaining answer. It splits the remaining words only.",
+        }
+    }
+}
+
+/// Classify what `guess` does for `answers`, given the likely subset.
+///
+/// `likely_answers` must be a subset of `answers`. When it is empty, every
+/// remaining answer counts as possible, not likely.
+pub fn classify_guess_strategy(
+    guess: &str,
+    answers: &[String],
+    likely_answers: &[String],
+) -> GuessStrategy {
+    match answers.len() {
+        0 => GuessStrategy::Probe,
+        1 => GuessStrategy::PlayOnlyAnswer,
+        2 => GuessStrategy::PlayPair,
+        _ => {
+            if likely_answers.iter().any(|word| word == guess) {
+                GuessStrategy::PlayLikelyAnswer
+            } else if answers.iter().any(|word| word == guess) {
+                GuessStrategy::PlayPossibleAnswer
+            } else {
+                GuessStrategy::Probe
+            }
+        }
+    }
+}
+
+fn compare_scores_weighted(left: &GuessScore, right: &GuessScore) -> Ordering {
+    left.expected_guesses
+        .total_cmp(&right.expected_guesses)
+        .then_with(|| right.entropy_bits.total_cmp(&left.entropy_bits))
+        .then_with(|| left.worst_case.cmp(&right.worst_case))
+        .then_with(|| left.expected_remaining.total_cmp(&right.expected_remaining))
+        .then_with(|| left.guess.cmp(&right.guess))
+}
+
 fn compare_scores(left: &GuessScore, right: &GuessScore, answers: &HashSet<String>) -> Ordering {
     right
         .entropy_bits
@@ -129,12 +267,27 @@ pub fn rank_guesses(answers: &[String], guesses: &[String], limit: usize) -> Vec
     job.finish()
 }
 
+/// Rank guesses with corpus-frequency priors (likely-answer mode).
+///
+/// Each candidate answer gets a prior from [`crate::frequency::prior`]. A guess
+/// that is itself a likely answer ranks higher when its information is similar
+/// to an unlikely probe, so a common word wins as the terminal guess.
+pub fn rank_guesses_likely(
+    answers: &[String],
+    guesses: &[String],
+    limit: usize,
+) -> Vec<GuessScore> {
+    let job = RankingJob::new_likely(answers, guesses, limit);
+    job.finish()
+}
+
 /// Rank guesses with the selected strategy.
 ///
 /// `RankingMode::Lookahead` first keeps the top [`LOOKAHEAD_WINDOW`] greedy
-/// guesses, then reorders them by a cheap one-step lookahead cost. It is much
-/// faster than a full decision-tree search but plays closer to the leaderboard
-/// tree-search solvers than greedy ranking.
+/// guesses, then reorders them by a two-step expected-guess cost. Each feedback
+/// bucket estimates the next guess by trying every candidate follow-up and
+/// scoring its real feedback buckets. It is slower than greedy ranking but
+/// plays closer to the leaderboard tree-search solvers.
 pub fn rank_guesses_with(
     answers: &[String],
     guesses: &[String],
@@ -165,7 +318,7 @@ fn rank_guesses_lookahead(answers: &[String], guesses: &[String], limit: usize) 
     ordered
 }
 
-/// Reorder greedy [`GuessScore`] results by one-step lookahead cost.
+/// Reorder greedy [`GuessScore`] results by deeper lookahead cost.
 ///
 /// The UI uses this to refine its top greedy candidates after incremental
 /// ranking finishes.
@@ -218,10 +371,21 @@ pub struct RankingJob {
     next_guess: usize,
     limit: usize,
     best: Vec<GuessScore>,
+    /// Per-answer priors for likely-answer mode; `None` means uniform greedy ranking.
+    weights: Option<Vec<f64>>,
 }
 
 impl RankingJob {
     pub fn new(answers: &[String], guesses: &[String], limit: usize) -> Self {
+        Self::build(answers, guesses, limit, false)
+    }
+
+    /// Create a ranking job weighted by corpus-frequency priors.
+    pub fn new_likely(answers: &[String], guesses: &[String], limit: usize) -> Self {
+        Self::build(answers, guesses, limit, true)
+    }
+
+    fn build(answers: &[String], guesses: &[String], limit: usize, likely: bool) -> Self {
         let valid_answers = valid_answers(answers);
         let len = valid_answers.first().map(String::len).unwrap_or(0);
 
@@ -238,6 +402,16 @@ impl RankingJob {
             .collect();
 
         let answer_set = valid_answers.iter().cloned().collect();
+        let weights = if likely {
+            Some(
+                valid_answers
+                    .iter()
+                    .map(|answer| crate::frequency::prior(answer))
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
         Self {
             answers: valid_answers,
@@ -250,6 +424,7 @@ impl RankingJob {
             next_guess: 0,
             limit,
             best: Vec::new(),
+            weights,
         }
     }
 
@@ -281,11 +456,22 @@ impl RankingJob {
 
         while self.next_guess < end {
             let index = self.next_guess;
-            if let Some(score) = score_validated(&self.guesses[index], &self.answers) {
+            let score = match &self.weights {
+                Some(weights) => {
+                    weighted_score_validated(&self.guesses[index], &self.answers, weights)
+                }
+                None => score_validated(&self.guesses[index], &self.answers),
+            };
+            if let Some(score) = score {
                 self.best.push(score);
-                let answer_set = &self.answer_set;
-                self.best
-                    .sort_by(|left, right| compare_scores(left, right, answer_set));
+                match &self.weights {
+                    Some(_) => self.best.sort_by(compare_scores_weighted),
+                    None => {
+                        let answer_set = &self.answer_set;
+                        self.best
+                            .sort_by(|left, right| compare_scores(left, right, answer_set));
+                    }
+                }
                 self.best.truncate(self.limit);
             }
             self.next_guess += 1;

@@ -35,6 +35,8 @@ pub enum DictionaryChoice {
     #[default]
     Answers,
     Guesses,
+    /// Accepted guesses ordered and weighted by English corpus frequency.
+    Likely,
     Custom,
 }
 
@@ -125,6 +127,7 @@ impl PuzzleData {
         validate_structure(payload.len, &payload.clues, &payload.guesses)?;
         let dictionary = match payload.dictionary {
             DictionaryChoice::Guesses => DictionaryChoice::Guesses,
+            DictionaryChoice::Likely => DictionaryChoice::Likely,
             _ => DictionaryChoice::Answers,
         };
         Ok(Self {

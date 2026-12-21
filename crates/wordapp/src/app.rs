@@ -13,9 +13,10 @@ use wordcore::book::{
 use wordcore::clues::{full_mask, parse_masks, LetterClue, Presence};
 use wordcore::constraints::{Constraints, GuessFeedback};
 use wordcore::dictionary::{official_answers, official_guesses, parse_words};
+use wordcore::frequency;
 use wordcore::solver::{
-    expected_guesses_after_group, filter_words, order_scores_by_lookahead, rank_guesses,
-    score_guess, GuessScore, RankingJob, LOOKAHEAD_WINDOW,
+    classify_guess_strategy, expected_guesses_after_group, filter_words, order_scores_by_lookahead,
+    rank_guesses, score_guess, GuessScore, GuessStrategy, RankingJob, LOOKAHEAD_WINDOW,
 };
 use wordcore::wordle::{Cell, Pattern};
 
@@ -29,7 +30,7 @@ use crate::theme::{
 use crate::widgets::{
     brand_mark, button, card, clue_cell, divider, expected_guesses_bar, feedback_tile, fixed_mask,
     lattice_panel, lattice_tiles, luck_bar, mini_tiles, page_grid_shape, panel_button,
-    panel_mini_tiles, panel_progress_bar, pattern_row, skill_bar, ButtonKind,
+    panel_mini_tiles, panel_progress_bar, pattern_row, skill_bar, strategy_chip, ButtonKind,
 };
 
 const SAVE_KEY: &str = "wordlattice.puzzle.v1";
@@ -98,7 +99,6 @@ struct RankState {
     total_pairs: u128,
     lookahead_scores: Option<Vec<GuessScore>>,
     cached_scores: Vec<GuessScore>,
-    cached_note: Option<String>,
 }
 
 impl RankState {
@@ -110,7 +110,6 @@ impl RankState {
             total_pairs: 0,
             lookahead_scores: None,
             cached_scores: Vec::new(),
-            cached_note: None,
         }
     }
 }
@@ -158,7 +157,12 @@ pub struct WordApp {
 
     constraints: Constraints,
     candidates: Vec<String>,
+    /// Remaining candidates that are common enough to count as likely answers.
+    likely_candidates: Vec<String>,
     candidate_fixed_mask: u32,
+    /// Answers mode switched to likely accepted guesses because the official
+    /// answer list left other likely answers possible.
+    likely_overridden: bool,
     universe: Vec<String>,
     rank: RankState,
 }
@@ -225,7 +229,9 @@ impl WordApp {
             derived_universe_revision: u64::MAX,
             constraints,
             candidates: Vec::new(),
+            likely_candidates: Vec::new(),
             candidate_fixed_mask: 0,
+            likely_overridden: false,
             universe: Vec::new(),
             rank: RankState::idle(),
         };
@@ -385,7 +391,7 @@ impl WordApp {
     fn answer_source(&self) -> &[String] {
         match self.data.dictionary {
             DictionaryChoice::Answers => official_answers(),
-            DictionaryChoice::Guesses => official_guesses(),
+            DictionaryChoice::Guesses | DictionaryChoice::Likely => official_guesses(),
             DictionaryChoice::Custom => &self.data.custom_words,
         }
     }
@@ -394,6 +400,7 @@ impl WordApp {
         match self.data.dictionary {
             DictionaryChoice::Answers => "Wordle answers".to_owned(),
             DictionaryChoice::Guesses => "Accepted guesses".to_owned(),
+            DictionaryChoice::Likely => "Likely answers".to_owned(),
             DictionaryChoice::Custom => "Custom list".to_owned(),
         }
     }
@@ -408,7 +415,9 @@ impl WordApp {
         if self.derived_universe_revision != self.universe_revision {
             self.universe = match self.data.dictionary {
                 DictionaryChoice::Custom => Vec::new(),
-                DictionaryChoice::Answers | DictionaryChoice::Guesses => official_guesses()
+                DictionaryChoice::Answers
+                | DictionaryChoice::Guesses
+                | DictionaryChoice::Likely => official_guesses()
                     .iter()
                     .filter(|word| word.len() == self.data.len)
                     .cloned()
@@ -429,6 +438,34 @@ impl WordApp {
             } else {
                 Vec::new()
             };
+            let likely_words = if self.data.dictionary == DictionaryChoice::Answers {
+                frequency::likely_words_matching(&self.constraints)
+            } else {
+                Vec::new()
+            };
+            let likely_override = likely_answer_override(
+                self.data.dictionary,
+                self.data.len,
+                feedbacks.is_empty(),
+                self.data.clues.is_empty(),
+                &candidates,
+                likely_words,
+            );
+            let mut candidates = candidates;
+            if let Some(likely) = likely_override {
+                candidates = likely;
+                self.likely_overridden = true;
+            } else {
+                self.likely_overridden = false;
+                if self.data.dictionary == DictionaryChoice::Likely {
+                    candidates.sort_by(|left, right| {
+                        frequency::prior(right)
+                            .total_cmp(&frequency::prior(left))
+                            .then_with(|| left.cmp(right))
+                    });
+                }
+            }
+            self.likely_candidates = frequency::likely_words(&candidates);
             self.candidates = candidates;
             let constraints = &self.constraints;
             self.candidate_fixed_mask =
@@ -449,12 +486,16 @@ impl WordApp {
         }
     }
 
+    fn weighted_ranking(&self) -> bool {
+        self.data.dictionary == DictionaryChoice::Likely || self.likely_overridden
+    }
+
     fn start_ranking(&mut self) {
         if self.candidates.len() <= 1 {
             self.rank = RankState::idle();
             return;
         }
-        let (cached_scores, cached_complete, cached_note) = self.cached_next_guess_scores();
+        let (cached_scores, cached_complete) = self.cached_next_guess_scores();
         if cached_complete {
             self.rank = RankState {
                 job: None,
@@ -463,7 +504,6 @@ impl WordApp {
                 total_pairs: 0,
                 lookahead_scores: None,
                 cached_scores,
-                cached_note,
             };
             return;
         }
@@ -477,7 +517,6 @@ impl WordApp {
                 total_pairs: 0,
                 lookahead_scores: None,
                 cached_scores,
-                cached_note,
             };
             return;
         }
@@ -496,22 +535,21 @@ impl WordApp {
                 total_pairs: pairs,
                 lookahead_scores: None,
                 cached_scores,
-                cached_note,
             };
             return;
         }
+        let job = if self.weighted_ranking() {
+            RankingJob::new_likely(&self.candidates, &guesses, LOOKAHEAD_WINDOW.max(5))
+        } else {
+            RankingJob::new(&self.candidates, &guesses, LOOKAHEAD_WINDOW.max(5))
+        };
         self.rank = RankState {
-            job: Some(RankingJob::new(
-                &self.candidates,
-                &guesses,
-                LOOKAHEAD_WINDOW.max(5),
-            )),
+            job: Some(job),
             blocked: None,
             total_guesses: guesses.len(),
             total_pairs: pairs,
             lookahead_scores: None,
             cached_scores,
-            cached_note,
         };
     }
 
@@ -526,7 +564,11 @@ impl WordApp {
         let finished = job.is_done();
         if finished && self.rank.lookahead_scores.is_none() {
             let results = job.results().to_vec();
-            let ordered = order_scores_by_lookahead(&self.candidates, results);
+            let ordered = if self.weighted_ranking() {
+                results
+            } else {
+                order_scores_by_lookahead(&self.candidates, results)
+            };
             self.rank.lookahead_scores = Some(ordered.into_iter().take(5).collect());
             ctx.request_repaint();
         } else if !finished {
@@ -587,15 +629,15 @@ impl WordApp {
         scores
     }
 
-    fn cached_next_guess_scores(&self) -> (Vec<GuessScore>, bool, Option<String>) {
-        if self.data.len != 5 || !self.data.clues.is_empty() {
-            return (Vec::new(), false, None);
+    fn cached_next_guess_scores(&self) -> (Vec<GuessScore>, bool) {
+        if self.data.len != 5 || !self.data.clues.is_empty() || self.likely_overridden {
+            return (Vec::new(), false);
         }
         let feedbacks = self.data.guesses_for_constraints();
         let (universe, uses_answer_tree) = match self.data.dictionary {
             DictionaryChoice::Answers => (BookUniverse::Answers, true),
             DictionaryChoice::Guesses => (BookUniverse::Accepted, false),
-            DictionaryChoice::Custom => return (Vec::new(), false, None),
+            DictionaryChoice::Likely | DictionaryChoice::Custom => return (Vec::new(), false),
         };
         if feedbacks.is_empty() {
             let pool = self.ranking_guess_pool();
@@ -619,22 +661,13 @@ impl WordApp {
                 }
                 scores.push(score);
             }
-            if scores.is_empty() {
-                return (scores, false, None);
-            }
             let complete = scores.len() >= 5;
-            let note = if uses_answer_tree {
-                "Cached starter ranking from full depth-2 decision trees over official answers."
-                    .to_owned()
-            } else {
-                "Cached starter order; estimates use all accepted guesses as answers.".to_owned()
-            };
-            return (scores, complete, Some(note));
+            return (scores, complete);
         }
         let first = feedbacks.first().expect("feedback list is not empty");
         let starter = first.guess.clone();
         if !starters(universe).contains(&starter.as_str()) {
-            return (Vec::new(), false, None);
+            return (Vec::new(), false);
         }
         let history: Vec<(&str, Pattern)> = feedbacks
             .iter()
@@ -642,20 +675,16 @@ impl WordApp {
             .collect();
         let recommendations = cached_recommendations(universe, starter.as_str(), &history, 2);
         if recommendations.is_empty() {
-            return (Vec::new(), false, None);
+            return (Vec::new(), false);
         }
         let scores: Vec<GuessScore> = recommendations
             .into_iter()
             .filter_map(|guess| score_guess(guess, &self.candidates))
             .collect();
         if scores.is_empty() {
-            return (Vec::new(), false, None);
+            return (Vec::new(), false);
         }
-        let note = format!(
-            "Top cached replies for starter {}; live ranking fills the remaining slots.",
-            starter.to_ascii_uppercase()
-        );
-        (scores, false, Some(note))
+        (scores, false)
     }
 
     fn find_ranked_score(&self, guess: &str) -> Option<GuessScore> {
@@ -741,7 +770,9 @@ impl WordApp {
                     return;
                 }
             }
-            DictionaryChoice::Answers | DictionaryChoice::Guesses if self.data.len != 5 => {
+            DictionaryChoice::Answers | DictionaryChoice::Guesses | DictionaryChoice::Likely
+                if self.data.len != 5 =>
+            {
                 self.data.len = 5;
                 self.data.clear_inputs();
                 self.feedback_rows.clear();
@@ -1467,6 +1498,15 @@ impl WordApp {
                 .font(semibold(13.0))
                 .color(p.text),
             );
+            if self.data.dictionary != DictionaryChoice::Likely
+                && !self.likely_candidates.is_empty()
+            {
+                ui.label(
+                    RichText::new("Tinted words are likely answers.")
+                        .font(regular(11.5))
+                        .color(p.muted),
+                );
+            }
             ui.add_space(4.0);
             self.candidate_list_view(ui, p);
         });
@@ -1540,15 +1580,25 @@ impl WordApp {
                 RichText::new(format!(
                     "out of {} {}",
                     count(self.answer_source().len()),
-                    if self.data.dictionary == DictionaryChoice::Answers {
-                        "possible answers"
-                    } else {
-                        "words searched"
+                    match self.data.dictionary {
+                        DictionaryChoice::Answers => "possible answers",
+                        DictionaryChoice::Likely => "accepted guesses, ordered by frequency",
+                        _ => "words searched",
                     }
                 ))
                 .font(regular(12.5))
                 .color(p.muted),
             );
+            if self.data.dictionary != DictionaryChoice::Likely
+                && !self.likely_candidates.is_empty()
+            {
+                ui.label(
+                    RichText::new(format!("· {} likely", count(self.likely_candidates.len())))
+                        .font(medium(12.5))
+                        .color(p.accent),
+                )
+                .on_hover_text("Common words treated as more likely answers.");
+            }
         });
     }
 
@@ -1579,6 +1629,14 @@ impl WordApp {
                         choice,
                         DictionaryChoice::Guesses,
                         format!("Accepted guesses · {}", count(official_guesses().len())),
+                    );
+                    ui.selectable_value(
+                        choice,
+                        DictionaryChoice::Likely,
+                        format!("Likely answers · {}", count(official_guesses().len())),
+                    )
+                    .on_hover_text(
+                        "Accepted guesses, sorted and ranked by English word frequency. Common words are treated as more likely answers.",
                     );
                     if !self.data.custom_words.is_empty() {
                         ui.selectable_value(
@@ -1850,11 +1908,37 @@ impl WordApp {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = fill_gap;
-                                    let response = mini_tiles(ui, p, word, cell, 4.0, fixed, true);
+                                    let likely_word = self.data.dictionary
+                                        != DictionaryChoice::Likely
+                                        && self
+                                            .likely_candidates
+                                            .iter()
+                                            .any(|candidate| candidate == *word);
+                                    let response =
+                                        mini_tiles(ui, p, word, cell, 4.0, fixed, likely_word);
                                     if response.clicked() {
                                         copy_word = Some((*word).clone());
                                     }
-                                    response.on_hover_text("Click to copy");
+                                    let response =
+                                        if self.data.dictionary == DictionaryChoice::Likely {
+                                            let hint = match frequency::rank(word) {
+                                                Some(rank) => format!(
+                                                    "Common word rank {} of {} · Click to copy",
+                                                    count(rank),
+                                                    count(frequency::ranked_word_count())
+                                                ),
+                                                None => "No corpus frequency entry · Click to copy"
+                                                    .to_owned(),
+                                            };
+                                            response.on_hover_text(hint)
+                                        } else if likely_word {
+                                            response.on_hover_text(
+                                                "Likely answer (common word) · Click to copy",
+                                            )
+                                        } else {
+                                            response.on_hover_text("Click to copy")
+                                        };
+                                    let _ = response;
                                     if icon_button_sized(
                                         ui,
                                         p,
@@ -1893,7 +1977,6 @@ impl WordApp {
             "Any accepted guess"
         };
 
-        let cached_note = self.rank.cached_note.clone();
         let blocked = self.rank.blocked.clone();
         let live_scores: Vec<GuessScore> = if let Some(job) = self.rank.job.as_ref() {
             self.rank
@@ -1922,8 +2005,6 @@ impl WordApp {
             };
             (total, fraction, job.is_done())
         });
-        let has_cache = !self.rank.cached_scores.is_empty();
-        let cache_only = self.rank.job.is_none() && has_cache;
         let mut expanded = self.expanded_guess.clone();
         let mut newly_clicked: Option<String> = None;
         let mut fill_guess: Option<String> = None;
@@ -1931,6 +2012,8 @@ impl WordApp {
         let mut clear_info = false;
         let mut anchor_update: Option<Rect> = None;
         let mut toggle_pool = false;
+        let strategy_candidates = self.candidates.clone();
+        let strategy_likely = self.likely_candidates.clone();
 
         lattice_panel(ui, p, |ui| {
             if ui.available_width() < 300.0 {
@@ -1969,13 +2052,6 @@ impl WordApp {
                 });
             }
 
-            if let Some(note) = cached_note.as_deref() {
-                ui.label(
-                    RichText::new(note)
-                        .font(regular(11.5))
-                        .color(p.on_panel_muted),
-                );
-            }
             ui.add_space(8.0);
 
             if let Some(message) = blocked.clone() {
@@ -2055,10 +2131,24 @@ impl WordApp {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let info = panel_icon_button(ui, p, Icon::Info, "", 30.0, true);
+                            let strategy = classify_guess_strategy(
+                                &score.guess,
+                                &strategy_candidates,
+                                &strategy_likely,
+                            );
                             let info = if is_info {
                                 info
                             } else {
-                                info.on_hover_ui(|ui| guess_info_ui(ui, p, score))
+                                info.on_hover_ui(|ui| {
+                                    guess_info_ui(
+                                        ui,
+                                        p,
+                                        score,
+                                        strategy,
+                                        strategy_likely.len(),
+                                        strategy_candidates.len(),
+                                    )
+                                })
                             };
                             if is_info {
                                 anchor_update = Some(info.rect);
@@ -2169,10 +2259,24 @@ impl WordApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let info =
                                         panel_icon_button(ui, p, Icon::Info, "", icon_size, false);
+                                    let strategy = classify_guess_strategy(
+                                        &score.guess,
+                                        &strategy_candidates,
+                                        &strategy_likely,
+                                    );
                                     let info = if is_info {
                                         info
                                     } else {
-                                        info.on_hover_ui(|ui| guess_info_ui(ui, p, score))
+                                        info.on_hover_ui(|ui| {
+                                            guess_info_ui(
+                                                ui,
+                                                p,
+                                                score,
+                                                strategy,
+                                                strategy_likely.len(),
+                                                strategy_candidates.len(),
+                                            )
+                                        })
                                     };
                                     if is_info {
                                         anchor_update = Some(info.rect);
@@ -2197,17 +2301,12 @@ impl WordApp {
 
             if !scores.is_empty() {
                 ui.add_space(2.0);
-                let footer = if cache_only {
-                    "All recommendations come from the pre-computed cache. Click a guess for feedback groups and expected guesses."
-                } else if has_cache {
-                    "Cached recommendations come first; live ranking fills the remaining slots. Click a guess for details."
-                } else {
-                    "Click a guess to see feedback groups and expected guesses. Hover the info icon for details."
-                };
                 ui.label(
-                    RichText::new(footer)
-                        .font(regular(11.5))
-                        .color(p.on_panel_muted),
+                    RichText::new(
+                        "Click a guess to see feedback groups and expected guesses. Hover the info icon for details.",
+                    )
+                    .font(regular(11.5))
+                    .color(p.on_panel_muted),
                 );
             }
         });
@@ -2480,6 +2579,9 @@ impl WordApp {
             self.info_open = None;
             return;
         };
+        let strategy = classify_guess_strategy(&guess, &self.candidates, &self.likely_candidates);
+        let likely_remaining = self.likely_candidates.len();
+        let total_remaining = self.candidates.len();
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.info_open = None;
             return;
@@ -2509,7 +2611,7 @@ impl WordApp {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(content_width);
-                        guess_info_ui(ui, p, &score);
+                        guess_info_ui(ui, p, &score, strategy, likely_remaining, total_remaining);
                     });
             });
         let popup_rect = area.response.rect;
@@ -3071,8 +3173,34 @@ fn derive_feedback_clues(len: usize, feedbacks: &[GuessFeedback]) -> Vec<Derived
     derived
 }
 
-fn guess_info_ui(ui: &mut Ui, p: &Palette, score: &GuessScore) {
+fn guess_info_ui(
+    ui: &mut Ui,
+    p: &Palette,
+    score: &GuessScore,
+    strategy: GuessStrategy,
+    likely_remaining: usize,
+    total_remaining: usize,
+) {
     ui.set_max_width(240.0);
+    strategy_chip(ui, p, strategy.label());
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(strategy.description())
+            .font(regular(11.5))
+            .color(p.muted),
+    );
+    if likely_remaining > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{} of {} remaining words are likely.",
+                count(likely_remaining),
+                count(total_remaining)
+            ))
+            .font(regular(11.5))
+            .color(p.muted),
+        );
+    }
+    ui.add_space(5.0);
     ui.label(
         RichText::new(format!("{:.2} bits", score.entropy_bits))
             .font(semibold(12.5))
@@ -3152,6 +3280,39 @@ fn two_column_layout(
     ));
 }
 
+/// Pick the answers to suggest from in Answers mode.
+///
+/// When the official answer list still leaves several likely accepted guesses
+/// as possible answers, the UI must not trust an answer-only suggestion. It
+/// switches to those likely words so weighted ranking can pick a separating
+/// guess or the most likely answer. Opening positions keep the cached starter
+/// order, and a single official answer with no likely rival stays unchanged.
+fn likely_answer_override(
+    dictionary: DictionaryChoice,
+    len: usize,
+    feedbacks_empty: bool,
+    clues_empty: bool,
+    candidates: &[String],
+    likely_words: Vec<String>,
+) -> Option<Vec<String>> {
+    if dictionary != DictionaryChoice::Answers || len != 5 {
+        return None;
+    }
+    let opening = feedbacks_empty && clues_empty;
+    if opening {
+        return None;
+    }
+    let multiple_likely = likely_words.len() >= 2;
+    let lone_likely_rival = candidates.len() <= 1
+        && likely_words.len() == 1
+        && candidates.first() != likely_words.first();
+    if multiple_likely || lone_likely_rival {
+        Some(likely_words)
+    } else {
+        None
+    }
+}
+
 fn template_matches(word: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return true;
@@ -3189,6 +3350,146 @@ fn web_publish_share_link(code: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn likely_override_rejects_answer_only_suggestions_after_feedback() {
+        let official = vec!["nexus".to_owned()];
+        let likely = vec!["menus".to_owned(), "genus".to_owned(), "nexus".to_owned()];
+        let picked = likely_answer_override(
+            DictionaryChoice::Answers,
+            5,
+            false,
+            true,
+            &official,
+            likely.clone(),
+        );
+        assert_eq!(picked, Some(likely));
+
+        // A single likely rival replaces a lone official answer.
+        let picked = likely_answer_override(
+            DictionaryChoice::Answers,
+            5,
+            false,
+            false,
+            &["nexus".to_owned()],
+            vec!["genus".to_owned()],
+        );
+        assert_eq!(picked, Some(vec!["genus".to_owned()]));
+
+        // An empty official list still offers a likely answer.
+        let picked = likely_answer_override(
+            DictionaryChoice::Answers,
+            5,
+            false,
+            false,
+            &[],
+            vec!["genus".to_owned()],
+        );
+        assert_eq!(picked, Some(vec!["genus".to_owned()]));
+    }
+
+    #[test]
+    fn likely_override_keeps_safe_and_opening_states() {
+        let official = vec!["crane".to_owned()];
+        // Opening position keeps the cached starter order.
+        assert_eq!(
+            likely_answer_override(
+                DictionaryChoice::Answers,
+                5,
+                true,
+                true,
+                &official,
+                vec!["crane".to_owned(), "slate".to_owned()],
+            ),
+            None
+        );
+        // One official answer that is also the only likely word is safe.
+        assert_eq!(
+            likely_answer_override(
+                DictionaryChoice::Answers,
+                5,
+                false,
+                true,
+                &official,
+                vec!["crane".to_owned()],
+            ),
+            None
+        );
+        // One likely word among several rare official answers is not enough to override.
+        assert_eq!(
+            likely_answer_override(
+                DictionaryChoice::Answers,
+                5,
+                false,
+                true,
+                &["crane".to_owned(), "klutz".to_owned()],
+                vec!["crane".to_owned()],
+            ),
+            None
+        );
+        // Other dictionaries keep their own rules.
+        for dictionary in [
+            DictionaryChoice::Guesses,
+            DictionaryChoice::Likely,
+            DictionaryChoice::Custom,
+        ] {
+            assert_eq!(
+                likely_answer_override(
+                    dictionary,
+                    5,
+                    false,
+                    true,
+                    &official,
+                    vec!["crane".to_owned(), "trace".to_owned()],
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn likely_override_applies_to_clue_only_states_and_five_letter_answers() {
+        let official = vec!["nexus".to_owned()];
+        let likely = vec!["menus".to_owned(), "genus".to_owned()];
+        // Clues without feedback are still past the opening state.
+        assert_eq!(
+            likely_answer_override(
+                DictionaryChoice::Answers,
+                5,
+                true,
+                false,
+                &official,
+                likely.clone(),
+            ),
+            Some(likely.clone())
+        );
+        // Other word lengths keep their own candidate lists.
+        for len in [3, 4, 6, 10] {
+            assert_eq!(
+                likely_answer_override(
+                    DictionaryChoice::Answers,
+                    len,
+                    false,
+                    false,
+                    &official,
+                    likely.clone(),
+                ),
+                None
+            );
+        }
+        // No likely words means nothing to override with.
+        assert_eq!(
+            likely_answer_override(
+                DictionaryChoice::Answers,
+                5,
+                false,
+                false,
+                &official,
+                Vec::new(),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn word_filter_accepts_underscores_hyphens_and_exact_letters() {

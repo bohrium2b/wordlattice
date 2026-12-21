@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-/// Number of top greedy guesses evaluated by the one-step lookahead ranking.
+/// Number of top greedy guesses evaluated by the deeper lookahead ranking.
 pub const LOOKAHEAD_WINDOW: usize = 25;
 
 const MAX_WORD_LEN: usize = 15;
@@ -139,11 +139,12 @@ pub fn expected_after_entropy(bits: f64) -> f64 {
     solved_next + 2.0 * (1.0 - solved_next) + 1.5 * bits / 11.5
 }
 
-/// Cheap one-step lookahead cost for a guess.
+/// Two-step expected-guess cost for a guess.
 ///
-/// Each feedback bucket assumes the next guess is the best candidate answer in
-/// that bucket. The remaining state uses the entropy-to-expected-guesses
-/// regression from 3b1b's Wordle solver. Lower values are better.
+/// Each feedback bucket estimates the next guess by trying every candidate
+/// answer in the bucket and scoring its real feedback buckets. Each resulting
+/// sub-bucket uses the entropy-to-expected-guesses regression from 3b1b's
+/// Wordle solver. Lower values are better.
 pub fn lookahead_cost(guess: &str, answers: &[String]) -> f64 {
     if answers.is_empty() {
         return 0.0;
@@ -180,32 +181,24 @@ pub fn lookahead_cost(guess: &str, answers: &[String]) -> f64 {
             }
 
             let c_f = c as f64;
-            let mut best_entropy = 0.0f64;
+            let mut best_remaining = f64::INFINITY;
             for &answer_index in bucket {
                 let second = answers[answer_index].as_bytes();
-                touched.clear();
-                for &other_index in bucket {
-                    let second_code = score_code(second, answers[other_index].as_bytes()) as usize;
-                    if counts[second_code] == 0 {
-                        touched.push(second_code as u32);
-                    }
-                    counts[second_code] += 1;
-                }
-                let mut entropy = 0.0f64;
-                for &pattern in &touched {
-                    let count = counts[pattern as usize] as f64;
-                    counts[pattern as usize] = 0;
-                    let p = count / c_f;
-                    entropy -= p * p.log2();
-                }
-                if entropy > best_entropy {
-                    best_entropy = entropy;
+                let remaining = remaining_after_second(
+                    second,
+                    bucket,
+                    answers,
+                    &mut counts,
+                    &mut touched,
+                    c_f,
+                    green_code,
+                );
+                if remaining < best_remaining {
+                    best_remaining = remaining;
                 }
             }
 
-            let remaining = (c_f.log2() - best_entropy).max(0.0);
-            let hit = 1.0 / c_f;
-            total += probability * (2.0 + (1.0 - hit) * expected_after_entropy(remaining));
+            total += probability * (2.0 + best_remaining);
         }
     } else {
         let mut map: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -228,30 +221,210 @@ pub fn lookahead_cost(guess: &str, answers: &[String]) -> f64 {
             }
 
             let c_f = c as f64;
-            let mut best_entropy = 0.0f64;
+            let mut best_remaining = f64::INFINITY;
             for &answer_index in &bucket {
                 let second = answers[answer_index].as_bytes();
-                let mut counts: HashMap<u32, usize> = HashMap::new();
-                for &other_index in &bucket {
-                    let second_code = score_code(second, answers[other_index].as_bytes());
-                    *counts.entry(second_code).or_insert(0) += 1;
-                }
-                let mut entropy = 0.0f64;
-                for count in counts.values() {
-                    let p = *count as f64 / c_f;
-                    entropy -= p * p.log2();
-                }
-                if entropy > best_entropy {
-                    best_entropy = entropy;
+                let remaining =
+                    remaining_after_second_map(second, &bucket, answers, c_f, green_code);
+                if remaining < best_remaining {
+                    best_remaining = remaining;
                 }
             }
 
-            let remaining = (c_f.log2() - best_entropy).max(0.0);
-            let hit = 1.0 / c_f;
-            total += probability * (2.0 + (1.0 - hit) * expected_after_entropy(remaining));
+            total += probability * (2.0 + best_remaining);
         }
     }
     total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remaining_after_second(
+    second: &[u8],
+    bucket: &[usize],
+    answers: &[String],
+    counts: &mut [usize],
+    touched: &mut Vec<u32>,
+    c_f: f64,
+    green_code: u32,
+) -> f64 {
+    touched.clear();
+    for &other_index in bucket {
+        let code = score_code(second, answers[other_index].as_bytes()) as usize;
+        if counts[code] == 0 {
+            touched.push(code as u32);
+        }
+        counts[code] += 1;
+    }
+    let mut remaining = 0.0f64;
+    for &pattern in touched.iter() {
+        let count = counts[pattern as usize];
+        counts[pattern as usize] = 0;
+        if pattern == green_code {
+            continue;
+        }
+        let count_f = count as f64;
+        remaining += (count_f / c_f) * expected_after_entropy(count_f.log2());
+    }
+    remaining
+}
+
+fn remaining_after_second_map(
+    second: &[u8],
+    bucket: &[usize],
+    answers: &[String],
+    c_f: f64,
+    green_code: u32,
+) -> f64 {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for &other_index in bucket {
+        let second_code = score_code(second, answers[other_index].as_bytes());
+        *counts.entry(second_code).or_insert(0) += 1;
+    }
+    let mut remaining = 0.0f64;
+    for (pattern, count) in counts {
+        if pattern == green_code {
+            continue;
+        }
+        let count_f = count as f64;
+        remaining += (count_f / c_f) * expected_after_entropy(count_f.log2());
+    }
+    remaining
+}
+
+/// Weighted feedback summary for likely-answer ranking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeightedSummary {
+    pub entropy_bits: f64,
+    pub expected_remaining: f64,
+    pub worst_case: usize,
+    /// Non-empty `(pattern code, count)` groups, ordered by pattern code.
+    pub buckets: Vec<(u32, usize)>,
+    /// Normalized weight of each bucket, aligned with `buckets`.
+    pub bucket_probabilities: Vec<f64>,
+    /// Total normalized weight of answers equal to the guess.
+    pub guess_probability: f64,
+    /// Entropy of the normalized answer weights before the guess.
+    pub prior_entropy: f64,
+}
+
+/// Weighted version of [`greedy_summary`]: answers carry non-negative weights,
+/// treated as the prior probability that each answer is the real one.
+///
+/// Returns `None` when `weights` does not match `answers` or sums to zero.
+pub fn weighted_summary(
+    guess: &str,
+    answers: &[String],
+    weights: &[f64],
+) -> Option<WeightedSummary> {
+    if answers.is_empty() || answers.len() != weights.len() {
+        return None;
+    }
+    let total: f64 = weights
+        .iter()
+        .filter(|weight| weight.is_finite() && **weight > 0.0)
+        .sum();
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let guess_bytes = guess.as_bytes();
+    let len = guess_bytes.len();
+    if len == 0 || len > MAX_WORD_LEN {
+        return None;
+    }
+    let mut guess_probability = 0.0f64;
+    let mut prior_entropy = 0.0f64;
+    let mut bucket_counts: Vec<(u32, usize)> = Vec::new();
+    let mut bucket_probabilities: Vec<f64> = Vec::new();
+    let mut entropy_bits = 0.0f64;
+    let mut expected_remaining = 0.0f64;
+    let mut worst_case = 0usize;
+
+    if len == 5 {
+        let mut counts = [0u16; FIVE_LETTER_PATTERNS];
+        let mut probabilities = [0.0f64; FIVE_LETTER_PATTERNS];
+        let mut touched = [0u8; FIVE_LETTER_PATTERNS];
+        let mut touched_count = 0usize;
+        for (answer, &weight) in answers.iter().zip(weights.iter()) {
+            let weight = if weight.is_finite() && weight > 0.0 {
+                weight
+            } else {
+                0.0
+            };
+            if weight == 0.0 {
+                continue;
+            }
+            let probability = weight / total;
+            prior_entropy -= probability * probability.log2();
+            if answer == guess {
+                guess_probability += probability;
+            }
+            let code = score_code(guess_bytes, answer.as_bytes()) as usize;
+            if counts[code] == 0 {
+                touched[touched_count] = code as u8;
+                touched_count += 1;
+            }
+            counts[code] += 1;
+            probabilities[code] += probability;
+        }
+        let mut touched_slice = touched[..touched_count].to_vec();
+        touched_slice.sort_unstable();
+        for code in touched_slice {
+            let code = code as usize;
+            let count = counts[code] as usize;
+            let probability = probabilities[code];
+            entropy_bits -= probability * probability.log2();
+            expected_remaining += probability * count as f64;
+            worst_case = worst_case.max(count);
+            bucket_counts.push((code as u32, count));
+            bucket_probabilities.push(probability);
+        }
+    } else {
+        let pattern_count = POW3[len] as usize;
+        let mut counts = vec![0usize; pattern_count];
+        let mut probabilities = vec![0.0f64; pattern_count];
+        let mut touched: Vec<u32> = Vec::new();
+        for (answer, &weight) in answers.iter().zip(weights.iter()) {
+            let weight = if weight.is_finite() && weight > 0.0 {
+                weight
+            } else {
+                0.0
+            };
+            if weight == 0.0 {
+                continue;
+            }
+            let probability = weight / total;
+            prior_entropy -= probability * probability.log2();
+            if answer == guess {
+                guess_probability += probability;
+            }
+            let code = score_code(guess_bytes, answer.as_bytes()) as usize;
+            if counts[code] == 0 {
+                touched.push(code as u32);
+            }
+            counts[code] += 1;
+            probabilities[code] += probability;
+        }
+        touched.sort_unstable();
+        for code in touched {
+            let count = counts[code as usize];
+            let probability = probabilities[code as usize];
+            entropy_bits -= probability * probability.log2();
+            expected_remaining += probability * count as f64;
+            worst_case = worst_case.max(count);
+            bucket_counts.push((code, count));
+            bucket_probabilities.push(probability);
+        }
+    }
+
+    Some(WeightedSummary {
+        entropy_bits: entropy_bits + 0.0,
+        expected_remaining,
+        worst_case,
+        buckets: bucket_counts,
+        bucket_probabilities,
+        guess_probability,
+        prior_entropy: prior_entropy + 0.0,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
