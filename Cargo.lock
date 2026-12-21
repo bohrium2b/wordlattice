@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "wordapp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "console_error_panic_hook",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "wordcore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
 ]

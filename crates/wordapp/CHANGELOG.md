@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/bohrium2b/wordlattice/compare/v0.1.0...v0.1.1) - 2026-12-21
+
+### Added
+
+- consider likely words
+
+### Other
+
+- Merge pull request #2 from bohrium2b/feat/likely-answers
+
 ## [0.1.0](https://github.com/bohrium2b/wordlattice/releases/tag/v0.1.0) - 2026-12-19
 
 ### Added
