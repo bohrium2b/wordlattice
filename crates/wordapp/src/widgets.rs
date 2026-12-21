@@ -318,7 +318,22 @@ pub fn feedback_tile(ui: &mut Ui, p: &Palette, letter: char, state: Cell, size: 
     response.on_hover_text(tip)
 }
 
+/// A small pill that names the strategy behind a ranked guess.
+pub fn strategy_chip(ui: &mut Ui, p: &Palette, label: &str) -> Response {
+    Frame::new()
+        .fill(p.accent_soft)
+        .stroke(Stroke::new(1.0_f32, p.accent))
+        .corner_radius(255)
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).font(semibold(10.5)).color(p.accent))
+        })
+        .response
+}
+
 /// A compact sequence of neutral tiles for a whole word.
+///
+/// `likely` tints the tiles when the word is a likely answer.
 pub fn mini_tiles(
     ui: &mut Ui,
     p: &Palette,
@@ -326,19 +341,14 @@ pub fn mini_tiles(
     cell: f32,
     gap: f32,
     fixed_mask: u32,
-    interactive: bool,
+    likely: bool,
 ) -> Response {
     let width =
         word.chars().count() as f32 * cell + word.chars().count().saturating_sub(1) as f32 * gap;
-    let sense = if interactive {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, cell), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, cell), Sense::click());
     let painter = ui.painter_at(rect.expand(8.0));
 
-    if interactive && response.hovered() {
+    if response.hovered() {
         painter.rect_filled(
             rect.expand2(Vec2::new(6.0, 3.0)),
             CornerRadius::same(8),
@@ -352,11 +362,25 @@ pub fn mini_tiles(
         let highlighted = fixed_mask & (1 << index) != 0;
         let fill = if highlighted {
             p.green_soft
+        } else if likely {
+            p.accent_soft
         } else {
             p.surface_alt
         };
-        let border = if highlighted { p.green_fill } else { p.border };
-        let text_color = if highlighted { p.green_text } else { p.text };
+        let border = if highlighted {
+            p.green_fill
+        } else if likely {
+            p.accent
+        } else {
+            p.border
+        };
+        let text_color = if highlighted {
+            p.green_text
+        } else if likely {
+            p.accent
+        } else {
+            p.text
+        };
         painter.rect(
             tile,
             CornerRadius::same((cell * 0.20).round() as u8),

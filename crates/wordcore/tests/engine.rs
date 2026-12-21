@@ -8,15 +8,365 @@ use wordcore::{
     clues::{full_mask, parse_masks, LetterClue, Presence},
     constraints::{Constraints, GuessFeedback},
     dictionary::{official_answers, official_guesses, parse_words},
+    frequency::{
+        frequency, is_likely, likely_words, likely_words_matching, normalize, parse_frequencies,
+        prior, rank, ranked_word_count, LIKELY_PRIOR,
+    },
     solver::{
-        expected_guesses_after_group, filter_words, order_scores_by_lookahead, rank_guesses,
-        rank_guesses_with, score_guess, RankingJob, RankingMode, LOOKAHEAD_WINDOW,
+        classify_guess_strategy, expected_guesses_after_group, filter_words,
+        order_scores_by_lookahead, rank_guesses, rank_guesses_likely, rank_guesses_with,
+        score_guess, score_guess_weighted, GuessStrategy, RankingJob, RankingMode,
+        LOOKAHEAD_WINDOW,
     },
     wordle::{score, Cell, Pattern},
 };
 
 fn strings(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[test]
+fn frequency_priors_rank_common_words_higher() {
+    let genus = frequency("genus").expect("genus has a corpus count");
+    let nexus = frequency("nexus").expect("nexus has a corpus count");
+    assert!(genus > nexus);
+    assert!(prior("genus") > prior("nexus"));
+    assert!(prior("nexus") > prior("aargh"));
+    assert!(rank("genus") < rank("nexus"));
+    assert_eq!(frequency("zzzzz"), None);
+    assert_eq!(rank("zzzzz"), None);
+    assert!(prior("zzzzz") > 0.0 && prior("zzzzz") < prior("aargh"));
+    assert_eq!(frequency("aahed"), None);
+
+    let parsed = parse_frequencies("# note\napple 10\nbad -1\nBANANA\t5\nwrong word\n");
+    assert_eq!(
+        parsed,
+        vec![("apple".to_owned(), 10), ("banana".to_owned(), 5)]
+    );
+}
+
+#[test]
+fn likely_words_filters_and_sorts_by_prior() {
+    let words = strings(&["nexus", "aargh", "genus", "crane"]);
+    let likely = likely_words(&words);
+    assert!(likely.iter().all(|word| is_likely(word)));
+    assert!(!likely.contains(&"aargh".to_owned()));
+    assert!(likely.contains(&"genus".to_owned()));
+    assert!(likely
+        .windows(2)
+        .all(|pair| prior(&pair[0]) >= prior(&pair[1])));
+    assert!(likely_words(&[]).is_empty());
+}
+
+#[test]
+fn guess_strategy_matches_wordle_analyzer_rules() {
+    let answers = strings(&["crane", "slate", "trace"]);
+    let likely = strings(&["crane", "slate"]);
+
+    // One answer left: play it.
+    assert_eq!(
+        classify_guess_strategy("crane", &answers[..1], &likely),
+        GuessStrategy::PlayOnlyAnswer
+    );
+    // Two answers left: play one of them instead of probing.
+    assert_eq!(
+        classify_guess_strategy("crane", &answers[..2], &likely),
+        GuessStrategy::PlayPair
+    );
+    assert_eq!(
+        classify_guess_strategy("adieu", &answers[..2], &likely),
+        GuessStrategy::PlayPair
+    );
+    // Three or more answers: separate likely, possible, and probe guesses.
+    assert_eq!(
+        classify_guess_strategy("crane", &answers, &likely),
+        GuessStrategy::PlayLikelyAnswer
+    );
+    assert_eq!(
+        classify_guess_strategy("trace", &answers, &likely),
+        GuessStrategy::PlayPossibleAnswer
+    );
+    assert_eq!(
+        classify_guess_strategy("adieu", &answers, &likely),
+        GuessStrategy::Probe
+    );
+    // Without likely data, remaining answers are only "possible".
+    assert_eq!(
+        classify_guess_strategy("crane", &answers, &[]),
+        GuessStrategy::PlayPossibleAnswer
+    );
+    assert_eq!(GuessStrategy::Probe.label(), "Probe");
+    assert!(!GuessStrategy::PlayLikelyAnswer.description().is_empty());
+}
+
+#[test]
+fn frequency_table_matches_the_asset_and_normalizes_lookups() {
+    let asset = include_str!("../../../assets/words/word_frequencies.txt");
+    let parsed = parse_frequencies(asset);
+    assert_eq!(ranked_word_count(), parsed.len());
+    assert!(parsed.len() > 8_000);
+    for (word, count) in &parsed {
+        assert_eq!(frequency(word), Some(*count), "{word}");
+        let word_rank = rank(word).unwrap_or_else(|| panic!("missing rank for {word}"));
+        assert!(
+            (1..=ranked_word_count()).contains(&word_rank),
+            "bad rank for {word}"
+        );
+        let word_prior = prior(word);
+        assert!(word_prior > 0.0 && word_prior < 1.0, "{word}: {word_prior}");
+        assert_eq!(is_likely(word), word_prior >= LIKELY_PRIOR, "{word}");
+    }
+
+    // Lookups ignore letter case.
+    assert_eq!(frequency("CRANE"), frequency("crane"));
+    assert_eq!(rank("CRANE"), rank("crane"));
+    assert_eq!(prior("CRANE"), prior("crane"));
+    assert_eq!(is_likely("CRANE"), is_likely("crane"));
+    assert!(prior("genus") > prior("nexus"));
+    assert!(rank("genus") < rank("nexus"));
+}
+
+#[test]
+fn weight_normalization_handles_positive_zero_and_non_finite_inputs() {
+    assert_eq!(normalize(&[1.0, 3.0]), Some(vec![0.25, 0.75]));
+    assert_eq!(normalize(&[2.0]), Some(vec![1.0]));
+    assert!(normalize(&[]).is_none());
+    assert!(normalize(&[0.0, 0.0]).is_none());
+    assert!(normalize(&[-1.0, 0.0]).is_none());
+    assert!(normalize(&[f64::NAN, f64::INFINITY]).is_none());
+    let mixed = normalize(&[-1.0, 1.0, 1.0]).unwrap();
+    assert!((mixed[1] - 0.5).abs() < 1e-12);
+    assert!((mixed[2] - 0.5).abs() < 1e-12);
+}
+
+#[test]
+fn likely_word_list_is_sorted_and_only_keeps_likely_words() {
+    let likely = likely_words(official_answers());
+    assert!(!likely.is_empty());
+    assert!(likely.iter().all(|word| is_likely(word)));
+    assert!(likely
+        .windows(2)
+        .all(|pair| prior(&pair[0]) >= prior(&pair[1])));
+    assert!(likely.iter().all(|word| official_answers().contains(word)));
+    assert!(likely
+        .windows(2)
+        .filter(|pair| prior(&pair[0]) == prior(&pair[1]))
+        .all(|pair| pair[0] <= pair[1]));
+
+    let rare = strings(&["aargh", "zzzzz", "crwth"]);
+    assert!(likely_words(&rare).is_empty());
+}
+
+#[test]
+fn weighted_scoring_matches_uniform_and_rejects_bad_weights() {
+    let answers = strings(&["crane", "slate"]);
+    let weights = vec![1.0, 1.0];
+    let weighted = score_guess_weighted("crane", &answers, &weights).unwrap();
+    let uniform = score_guess("crane", &answers).unwrap();
+    assert!((weighted.entropy_bits - uniform.entropy_bits).abs() < 1e-12);
+    assert!((weighted.expected_remaining - uniform.expected_remaining).abs() < 1e-12);
+    assert_eq!(weighted.worst_case, uniform.worst_case);
+    assert!((weighted.expected_guesses - uniform.expected_guesses).abs() < 1e-12);
+
+    // Skewed weights put probability 0.9 on CRANE, a solved bucket.
+    let skewed = score_guess_weighted("crane", &answers, &[0.9, 0.1]).unwrap();
+    let p = 0.9f64;
+    let expected_entropy = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2());
+    assert!((skewed.entropy_bits - expected_entropy).abs() < 1e-12);
+    assert!((skewed.expected_guesses - 1.1).abs() < 1e-12);
+    assert!(skewed.entropy_bits < uniform.entropy_bits);
+    assert!(skewed.expected_guesses < uniform.expected_guesses);
+    let probe = score_guess_weighted("adieu", &answers, &[0.9, 0.1]).unwrap();
+    assert!(skewed.expected_guesses < probe.expected_guesses);
+
+    // Zero weights skip answers; all weight on CRANE solves in one guess.
+    let focused = score_guess_weighted("crane", &answers, &[1.0, 0.0]).unwrap();
+    assert_eq!(focused.expected_guesses, 1.0);
+    assert_eq!(focused.buckets.len(), 1);
+    assert!(focused.entropy_bits.abs() < 1e-12);
+
+    // A non-finite weight counts as zero.
+    let non_finite = score_guess_weighted("crane", &answers, &[f64::NAN, 1.0]).unwrap();
+    assert_eq!(non_finite.buckets.len(), 1);
+    assert!(non_finite.entropy_bits.abs() < 1e-12);
+
+    assert!(score_guess_weighted("crane", &answers, &[1.0]).is_none());
+    assert!(score_guess_weighted("crane", &answers, &[0.0, 0.0]).is_none());
+    assert!(score_guess_weighted("crane", &answers, &[-1.0, -2.0]).is_none());
+    assert!(score_guess_weighted("CRANE", &answers, &weights).is_none());
+    assert!(score_guess_weighted("crane", &strings(&["CRANE", "slate"]), &weights).is_none());
+    let empty: Vec<String> = Vec::new();
+    assert!(score_guess_weighted("crane", &empty, &[]).is_none());
+}
+
+#[test]
+fn guess_strategy_labels_descriptions_and_edge_cases_cover_every_variant() {
+    let variants = [
+        GuessStrategy::PlayOnlyAnswer,
+        GuessStrategy::PlayPair,
+        GuessStrategy::PlayLikelyAnswer,
+        GuessStrategy::PlayPossibleAnswer,
+        GuessStrategy::Probe,
+    ];
+    let labels: Vec<&str> = variants.iter().map(|variant| variant.label()).collect();
+    let descriptions: Vec<&str> = variants
+        .iter()
+        .map(|variant| variant.description())
+        .collect();
+    assert!(labels.iter().all(|label| !label.is_empty()));
+    assert!(descriptions.iter().all(|text| !text.is_empty()));
+    for (index, label) in labels.iter().enumerate() {
+        assert!(!labels[..index].contains(label), "duplicate label {label}");
+        assert!(!descriptions[..index].contains(&descriptions[index]));
+    }
+
+    let answers = strings(&["crane", "slate"]);
+    let likely = strings(&["crane"]);
+    // No answers left: nothing is a remaining answer.
+    assert_eq!(
+        classify_guess_strategy("crane", &[], &likely),
+        GuessStrategy::Probe
+    );
+    // One answer left: any guess is the only-answer play.
+    assert_eq!(
+        classify_guess_strategy("adieu", &answers[..1], &likely),
+        GuessStrategy::PlayOnlyAnswer
+    );
+    // Two answers left: even a guess that is not a remaining answer is a pair play.
+    assert_eq!(
+        classify_guess_strategy("adieu", &answers, &likely),
+        GuessStrategy::PlayPair
+    );
+}
+
+#[test]
+fn likely_ranking_job_handles_limits_empty_and_invalid_inputs() {
+    let answers = strings(&["crane", "slate", "trace"]);
+    let guesses = strings(&[
+        "crane", "crane", "SLATE", "crates", "slate", "trace", "adieu",
+    ]);
+    assert!(rank_guesses_likely(&answers, &guesses, 0).is_empty());
+    let empty: Vec<String> = Vec::new();
+    assert!(rank_guesses_likely(&empty, &guesses, 5).is_empty());
+
+    let mut job = RankingJob::new_likely(&answers, &guesses, 2);
+    assert_eq!(job.total_guesses(), 4);
+    let one_shot = rank_guesses_likely(&answers, &guesses, 2);
+    while !job.is_done() {
+        let before = job.processed_guesses();
+        job.step(3);
+        assert!(job.processed_guesses() > before);
+    }
+    assert_eq!(job.results(), one_shot.as_slice());
+    assert_eq!(job.finish(), one_shot);
+
+    // Invalid and mismatched answers are skipped before weighting.
+    let mixed = strings(&["crane", "to", "CRANE", "slate"]);
+    let ranked = rank_guesses_likely(&mixed, &strings(&["crane", "slate"]), 5);
+    assert_eq!(ranked.len(), 2);
+    assert!(ranked
+        .iter()
+        .all(|score| score.buckets.iter().map(|(_, c)| c).sum::<usize>() == 2));
+}
+
+#[test]
+fn wordlebot_scores_stay_in_range_along_cached_games() {
+    let samples = ["crane", "slate", "zebra"];
+    for starter in starters(BookUniverse::Answers) {
+        for answer in samples {
+            let mut history: Vec<(&str, Pattern)> = Vec::new();
+            let mut played = 0;
+            while let Some(guess) = cached_guess(BookUniverse::Answers, starter, &history) {
+                let pattern = score(guess, answer).unwrap();
+                let scored = score_played_guess(starter, &history, guess, pattern).unwrap();
+                assert!(scored.skill <= 99, "{scored:?}");
+                assert!(scored.luck <= 99, "{scored:?}");
+                assert!(scored.candidates_after >= 1);
+                assert!(scored.candidates_after <= scored.candidates_before);
+                assert!(scored.best_expected_guesses > 0.0);
+                assert!(scored.expected_guesses >= scored.best_expected_guesses - 1e-9);
+                assert_eq!(scored.best_guess.len(), 5);
+                played += 1;
+                if guess == answer {
+                    assert_eq!(scored.candidates_after, 1);
+                    break;
+                }
+                history.push((guess, pattern));
+            }
+            assert!(played > 0, "{starter} / {answer}");
+            assert!(played <= 8, "{starter} / {answer}");
+        }
+    }
+}
+
+#[test]
+fn likely_ranking_prefers_the_more_common_terminal_guess() {
+    let answers = strings(&["adieu", "zebra"]);
+    // Both guesses split the two answers into singleton buckets, so information
+    // is equal. The uniform ranker picks "adieu" by name; the likely ranker
+    // must pick "zebra", the more common English word.
+    let ranked = rank_guesses_likely(&answers, &answers, 2);
+    assert_eq!(ranked[0].guess, "zebra");
+    assert_eq!(ranked[1].guess, "adieu");
+    assert!(ranked[0].entropy_bits <= 1.0 + 1e-12);
+    assert!(ranked[0].expected_guesses < ranked[1].expected_guesses);
+
+    let weights = vec![prior("adieu"), prior("zebra")];
+    let weighted = score_guess_weighted("zebra", &answers, &weights).unwrap();
+    assert!(weighted.expected_guesses < 1.5);
+    assert!(score_guess_weighted("zebra", &answers, &[1.0]).is_none());
+}
+
+#[test]
+fn likely_ranking_solves_salet_porus_nexus_with_genus_first() {
+    // After SALET and PORUS, both NEXUS and GENUS fit the feedback, and
+    // neither is forced yet. NEXUS is an official answer; GENUS is only an
+    // accepted guess. The likely ranker must recommend the more common word.
+    let answer = "nexus";
+    let feedbacks: Vec<GuessFeedback> = ["salet", "porus"]
+        .iter()
+        .map(|guess| GuessFeedback::new(*guess, score(guess, answer).unwrap()))
+        .collect();
+    let constraints = Constraints::build(5, &[], &feedbacks);
+    let candidates: Vec<String> = filter_words(official_guesses(), &constraints)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(candidates.contains(&"genus".to_owned()), "{candidates:?}");
+    assert!(candidates.contains(&"nexus".to_owned()), "{candidates:?}");
+
+    let likely = likely_words_matching(&constraints);
+    assert!(likely.contains(&"genus".to_owned()), "{likely:?}");
+    assert!(likely.contains(&"nexus".to_owned()), "{likely:?}");
+    assert!(!likely.contains(&"negus".to_owned()), "{likely:?}");
+    assert!(likely
+        .iter()
+        .all(|word| is_likely(word) && constraints.matches(word)));
+    assert!(likely
+        .windows(2)
+        .all(|pair| prior(&pair[0]) >= prior(&pair[1])));
+    assert!(is_likely("genus") && is_likely("nexus"));
+    assert!(!is_likely("negus") && !is_likely("zzzzz"));
+    assert!(prior("genus") >= LIKELY_PRIOR && prior("negus") < LIKELY_PRIOR);
+    assert!(likely_words_matching(&Constraints::build(4, &[], &[])).is_empty());
+
+    let ranked = rank_guesses_likely(&candidates, &candidates, candidates.len());
+    // GENUS is more common than NEXUS and must rank above it.
+    let position = |word: &str| {
+        ranked
+            .iter()
+            .position(|score| score.guess == word)
+            .unwrap_or_else(|| panic!("missing {word}"))
+    };
+    assert!(position("genus") < position("nexus"), "{:?}", ranked);
+
+    // The weighted job advances in steps and agrees with the one-shot ranking.
+    let top = ranked.into_iter().take(3).collect::<Vec<_>>();
+    let mut job = RankingJob::new_likely(&candidates, &candidates, 3);
+    while !job.is_done() {
+        job.step(1);
+    }
+    assert_eq!(job.results(), top.as_slice());
 }
 
 #[test]

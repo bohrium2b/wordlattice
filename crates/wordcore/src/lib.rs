@@ -8,6 +8,7 @@ pub mod book;
 pub mod clues;
 pub mod constraints;
 pub mod dictionary;
+pub mod frequency;
 mod ranking;
 pub mod solver;
 pub mod wordle;

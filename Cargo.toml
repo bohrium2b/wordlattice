@@ -12,7 +12,7 @@ repository = "https://example.invalid/wordlattice"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "persistence"] }
 egui = "0.31.1"
 wasm-bindgen = "0.2.100"
 wasm-bindgen-futures = "0.4"

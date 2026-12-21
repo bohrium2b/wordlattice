@@ -27,6 +27,29 @@ fn share_codes_round_trip_clues_feedback_and_dictionary() {
 }
 
 #[test]
+fn share_codes_round_trip_likely_dictionary() {
+    let mut data = shared_example();
+    data.dictionary = DictionaryChoice::Likely;
+    let decoded = PuzzleData::from_share_code(&data.share_code()).unwrap();
+    assert_eq!(decoded.dictionary, DictionaryChoice::Likely);
+}
+
+#[test]
+fn likely_dictionary_preserves_data_and_clears_only_inputs() {
+    let mut data = shared_example();
+    data.dictionary = DictionaryChoice::Likely;
+    let decoded = PuzzleData::from_share_code(&data.share_code()).unwrap();
+    assert_eq!(decoded.dictionary, DictionaryChoice::Likely);
+    assert_eq!(decoded.clues, data.clues);
+    assert_eq!(decoded.guesses, data.guesses);
+
+    data.clear_inputs();
+    assert_eq!(data.dictionary, DictionaryChoice::Likely);
+    assert!(data.clues.is_empty());
+    assert!(data.guesses.is_empty());
+}
+
+#[test]
 fn share_codes_accept_reasonable_whitespace() {
     let code = shared_example().share_code();
     let decoded = PuzzleData::from_share_code(&format!("  {code}\n")).unwrap();

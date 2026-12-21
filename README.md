@@ -10,7 +10,7 @@ Word Lattice is a clue-first Wordle workbench. Enter what you know about a word 
 - **Letter clue sync**: guess feedback also appears in the Letter clues tab under “From guess feedback”, with green cells for known positions.
 - **Possibilities**: filter the remaining words, click any word to copy it, or press its down-arrow button to add it to Guess feedback. Counts update as you add information.
 - **Ranked guesses**: inspect the best next guesses by information score. Press the info button for bits, worst case, and expected remaining words, or use the down-arrow button to fill that guess into Guess feedback.
-- **Dictionaries**: Wordle answers (2,015 words), accepted guesses (14,855 words), or your own plain-text word list. The UI supports 3–10 letter words.
+- **Dictionaries**: Wordle answers (2,015 words), accepted guesses (14,855 words), likely answers, or your own plain-text word list. Likely answers uses the accepted guesses and English word-frequency data: remaining words are sorted by frequency, and next guesses are frequency-weighted so a common word is preferred when several answers fit. The UI supports 3–10 letter words.
 - **Sharing**: copy a share code, or on the web copy a link with a `#p=<code>` fragment. Share codes include word length, clues, feedback, and dictionary choice. Custom word lists and theme stay local.
 - **Themes**: light and dark themes, with a sun/moon toggle in the header.
 
@@ -58,7 +58,7 @@ Windows desktop builds (`x86_64`) use the pinned Rust toolchain directly with Ca
 
 ## GitHub Actions
 
-- `.github/workflows/ci.yml` runs the flake checks on Linux (x86_64 and aarch64) and Apple Silicon macOS (aarch64) and builds and tests on Windows x86_64.
+- `.github/workflows/ci.yml` runs the flake checks on Linux (x86_64 and aarch64) and Apple Silicon macOS (aarch64) and builds and tests on Windows x86_64. It runs on pull requests and on pushes to `main`, so each change is checked once.
 - `.github/workflows/release-plz.yml` runs release-plz on every push to `main`. It opens a release PR that bumps the version in `Cargo.toml` and `Cargo.lock` and updates the changelog. It reads the bump from conventional commit messages (`fix:`, `feat:`, `feat!:`). Merging the PR creates the tag `vX.Y.Z`. This workflow needs a repository secret named `RELEASE_PLZ_TOKEN` that holds a personal access token with `contents: write` and `pull-requests: write`. GitHub does not start tag-triggered workflows from tags made by the built-in `GITHUB_TOKEN`, so a personal token is required.
 - `.github/workflows/release.yml` builds desktop artifacts for Linux (x86_64 and aarch64) and Apple Silicon macOS, a Windows x86_64 zip, and the web bundle (on Linux). Pushing a tag such as `v0.1.0` publishes these files as a GitHub release. You can also run it manually from the Actions tab.
 - `.github/workflows/docker.yml` builds the desktop image from `Dockerfile` and pushes it to GitHub Container Registry (`ghcr.io/<owner>/wordlattice`). Tags such as `v0.1.0` push `0.1.0` and `0.1`. Run it manually from the Actions tab to push `latest`.
@@ -102,6 +102,16 @@ Open <http://localhost:8080> after serving the web bundle. Browsers do not run W
 
 The `wasm-bindgen` command-line version must match the version in `Cargo.lock`; the build script checks this and stops if they differ.
 
+## Regression benchmarks
+
+The full likely-answer playthroughs are ignored by default. Run them with:
+
+```bash
+cargo test -p wordcore --release --test likely_regression -- --ignored --nocapture
+```
+
+One playthrough checks the default greedy solver over all 2,986 likely answers. The other compares wordcore word by word with a SALET reference tree built with jonathanolson/wordle-solver on the same list. Any word that needs more guesses than its limit is listed as a flag.
+
 ## Without Nix
 
 Use the toolchain pinned in `rust-toolchain.toml`, plus `wasm-bindgen-cli` at the version in `Cargo.lock`, and `python3` for serving. Then run the same `cargo` and script commands above.
@@ -122,3 +132,4 @@ The code is base64url-encoded JSON containing `version`, `len`, `clues`, `guesse
 - Fraunces, Inter and JetBrains Mono are bundled with their licence texts in `assets/fonts/`.
 - Icon geometry follows the Lucide icon set (ISC licence).
 - Word lists come from the official Wordle answer and accepted-guess sets in `assets/words/`.
+- Word-frequency data in `assets/words/word_frequencies.txt` comes from Peter Norvig's `count_1w.txt` (Google Web Trillion Word Corpus, MIT License), filtered to the accepted guesses.
